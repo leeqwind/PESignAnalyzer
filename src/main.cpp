@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <sstream>
 VOID PrintUsage()
 {
     std::cout
@@ -8,6 +9,7 @@ VOID PrintUsage()
         << "Options:" << endl
         << "  -c, --catalog <file>  Use a specific catalog as fallback." << endl
         << "      --embedded-only   Require an embedded signature." << endl
+        << "      --batch           Analyze multiple files in one process." << endl
         << "      --verify          Verify the Authenticode signature." << endl
         << "      --revocation <mode>" << endl
         << "                        Revocation mode: none, cache, or online." << endl
@@ -20,15 +22,120 @@ INT CommandLineError(LPCWSTR Message)
 {
     if (Message && *Message)
     {
-        std::wcerr << L"Error: " << Message << endl << endl;
+        std::cerr << "Error: " << Utf8(Message) << endl << endl;
     }
     PrintUsage();
     return 0x02;
 }
 
+static bool IsOption(LPCWSTR arg) {
+    static LPCWSTR const flags[] = {L"--", L"-c", L"--catalog", L"--embedded-only", L"--verify",
+        L"--revocation", L"--batch", L"-h", L"--help", L"/?", L"-V", L"--version"};
+    for (const auto& flag : flags) if (!wcscmp(arg, flag)) return true;
+    return !wcsncmp(arg, L"--catalog=", 10);
+}
+
+static int AnalyzeOne(LPCWSTR pwzFilePath, LPCWSTR pwzCatalogPath, BOOL bVerify,
+    REVOCATION_MODE revocation, std::ostream& out) {
+    PeImage image(pwzFilePath);
+    std::wstring CataFile;
+    std::string SignType;
+    std::list<SIGN_NODE_INFO> SignChain;
+    out << "filepath: " << Utf8(pwzFilePath) << endl;
+    if (!AnalyzePe(image, pwzCatalogPath, CataFile, SignType, SignChain)) {
+        DWORD error = GetLastError();
+        if (error == (DWORD)TRUST_E_NOSIGNATURE) {
+            out << "signtype: none" << endl;
+            return 1;
+        }
+        const char* reason = error == ERROR_BAD_EXE_FORMAT ? "Invalid PE format" :
+            error == (DWORD)CRYPT_E_NO_MATCH ? "File is not a member of the specified catalog" :
+            error == (DWORD)CRYPT_E_BAD_ENCODE ? "Cannot decode signature" : "Cannot read or analyze file";
+        out << "error: " << reason << " (0x" << std::hex << error << std::dec << ")" << endl;
+        if (pwzCatalogPath && *pwzCatalogPath) out << "catalog: " << Utf8(pwzCatalogPath) << endl;
+        return 3;
+    }
+    out << "signtype: " << SignType << endl;
+    out << "catafile: " << Utf8(CataFile.c_str()) << endl;
+    int status = 0;
+    if (bVerify) {
+        VERIFY_RESULT verification;
+        if (SignType == "cataloged")
+        {
+            VerifyCatalogPe(image, CataFile.c_str(),
+                revocation, verification);
+        }
+        else
+        {
+            VerifyEmbeddedPe(image, revocation,
+                verification);
+        }
+        out << "verification.overall: "
+            << verification.Overall << endl;
+        out << "verification.contentDigest: "
+            << verification.ContentDigest << endl;
+        out << "verification.cmsSignature: "
+            << verification.CmsSignature << endl;
+        out << "verification.certificateChain: "
+            << verification.CertificateChain << endl;
+        out << "verification.timestamp: "
+            << verification.TimeStamp << endl;
+        out << "verification.revocation: "
+            << verification.Revocation << endl;
+        if (verification.Error) out << "verification.errorCode: 0x" << std::hex
+            << verification.Error << std::dec << endl;
+        if (verification.Overall == "invalid") status = 3;
+        if (verification.Overall == "indeterminate") status = 4;
+    } else out << "verification.overall: not_performed" << endl;
+    out  << "-----------------------" << endl;
+    UINT idx = 0;
+    std::list<SIGN_NODE_INFO>::iterator iter = SignChain.begin();
+    for (; iter != SignChain.end(); iter++)
+    {
+        out << "[ The "               << ++idx << " Sign Info ]" << endl;
+        out << "timestamp:       "    << iter->CounterSign.TimeStamp << endl;
+        out << "version:         "    << iter->Version << endl;
+        out << "digestAlgorithm: "    << iter->DigestAlgorithm << endl;
+
+        if (iter->CertChain.empty()) out << "signerCertificate: unavailable" << endl;
+        std::list<CERT_NODE_INFO>::iterator iter1 = iter->CertChain.begin();
+        for (; iter1 != iter->CertChain.end(); iter1++)
+        {
+            out  <<  " |--" <<  "-------------------" << endl;
+            out  <<  " |- " <<  "subject:       " << iter1->SubjectName << endl;
+            out  <<  " |- " <<  "issuer:        " << iter1->IssuerName << endl;
+            out  <<  " |- " <<  "serial:        " << iter1->Serial << endl;
+            out  <<  " |- " <<  "thumbprint:    " << iter1->Thumbprint << endl;
+            out  <<  " |- " <<  "signAlgorithm: " << iter1->SignAlgorithm << endl;
+            out  <<  " |- " <<  "version:       " << iter1->Version << endl;
+            out  <<  " |- " <<  "notbefore:     " << iter1->NotBefore << endl;
+            out  <<  " |- " <<  "notafter:      " << iter1->NotAfter << endl;
+            out << " |- CRLpoint:      " << Utf8(iter1->CRLpoint.c_str()) << endl;
+        }
+        out << "-----------------------" << endl;
+    }
+    return status;
+}
+
+static void PrintReport(const std::string& report) {
+    HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD mode;
+    if (!GetConsoleMode(output, &mode)) { std::cout << report; return; }
+    int length = MultiByteToWideChar(CP_UTF8, 0, report.data(), (int)report.size(), NULL, 0);
+    std::vector<WCHAR> wide(length);
+    if (length) MultiByteToWideChar(CP_UTF8, 0, report.data(), (int)report.size(), wide.data(), length);
+    for (size_t offset = 0; offset < wide.size(); ) {
+        DWORD written = 0;
+        if (!WriteConsoleW(output, wide.data() + offset,
+                (DWORD)(std::min)(size_t(16384), wide.size() - offset), &written, NULL) || !written) break;
+        offset += written;
+    }
+}
+
 INT wmain(INT argc, WCHAR *argv[])
 {
-    LPCWSTR pwzFilePath = NULL;
+    std::vector<LPCWSTR> paths;
+    bool batch = false;
     LPCWSTR pwzCatalogPath = NULL;
     BOOL bEmbeddedOnly = FALSE;
     BOOL bVerify = FALSE;
@@ -54,10 +161,11 @@ INT wmain(INT argc, WCHAR *argv[])
             std::cout << "PESignAnalyzer " PESIGNANALYZER_VERSION << endl;
             return 0x00;
         }
+        else if (bProcessOptions && !lstrcmpW(argument, L"--batch")) batch = true;
         else if (bProcessOptions && (!lstrcmpW(argument, L"-c") ||
             !lstrcmpW(argument, L"--catalog")))
         {
-            if (++index >= argc)
+            if (++index >= argc || IsOption(argv[index]))
             {
                 return CommandLineError(L"--catalog requires a file path.");
             }
@@ -117,20 +225,11 @@ INT wmain(INT argc, WCHAR *argv[])
             message += argument;
             return CommandLineError(message.c_str());
         }
-        else if (pwzFilePath)
-        {
-            return CommandLineError(L"Only one input file can be analyzed at a time.");
-        }
-        else
-        {
-            pwzFilePath = argument;
-        }
+        else if (!*argument) return CommandLineError(L"An input path cannot be empty.");
+        else paths.push_back(argument);
     }
-
-    if (!pwzFilePath)
-    {
-        return CommandLineError(L"An input file is required.");
-    }
+    if (paths.empty()) return CommandLineError(L"An input file is required.");
+    if (!batch && paths.size() != 1) return CommandLineError(L"Use --batch to analyze multiple input files.");
     if (bEmbeddedOnly && pwzCatalogPath)
     {
         return CommandLineError(
@@ -141,74 +240,12 @@ INT wmain(INT argc, WCHAR *argv[])
         pwzCatalogPath = L"";
     }
 
-    BOOL            bReturn     = FALSE;
-    std::wstring    CataFile;
-    std::string     SignType;
-    std::list<SIGN_NODE_INFO> SignChain;
-
-    std::wcout << L"filepath: " << pwzFilePath << endl;
-    bReturn = AnalyzeFileDigitalSignature(pwzFilePath, pwzCatalogPath,
-        CataFile, SignType, SignChain);
-    if (!bReturn)
-    {
-        std::cout << "signtype: " << "none" << endl;
-        return 0x01;
+    int status = 0;
+    for (LPCWSTR file : paths) {
+        std::ostringstream report;
+        int current = AnalyzeOne(file, pwzCatalogPath, bVerify, revocation, report);
+        PrintReport(report.str());
+        if (!status && current) status = current;
     }
-    std::cout  << "signtype: "              << SignType << endl;
-    std::wcout << L"catafile: "             << CataFile << endl;
-    std::cout  << "-----------------------" << endl;
-    UINT idx = 0;
-    std::list<SIGN_NODE_INFO>::iterator iter = SignChain.begin();
-    for (; iter != SignChain.end(); iter++)
-    {
-        std::cout << "[ The "               << ++idx << " Sign Info ]" << endl;
-        std::cout << "timestamp:       "    << iter->CounterSign.TimeStamp << endl;
-        std::cout << "version:         "    << iter->Version << endl;
-        std::cout << "digestAlgorithm: "    << iter->DigestAlgorithm << endl;
-
-        std::list<CERT_NODE_INFO>::iterator iter1 = iter->CertChain.begin();
-        for (; iter1 != iter->CertChain.end(); iter1++)
-        {
-            std::cout  <<  " |--" <<  "-------------------" << endl;
-            std::cout  <<  " |- " <<  "subject:       " << iter1->SubjectName << endl;
-            std::cout  <<  " |- " <<  "issuer:        " << iter1->IssuerName << endl;
-            std::cout  <<  " |- " <<  "serial:        " << iter1->Serial << endl;
-            std::cout  <<  " |- " <<  "thumbprint:    " << iter1->Thumbprint << endl;
-            std::cout  <<  " |- " <<  "signAlgorithm: " << iter1->SignAlgorithm << endl;
-            std::cout  <<  " |- " <<  "version:       " << iter1->Version << endl;
-            std::cout  <<  " |- " <<  "notbefore:     " << iter1->NotBefore << endl;
-            std::cout  <<  " |- " <<  "notafter:      " << iter1->NotAfter << endl;
-            std::wcout << L" |- " << L"CRLpoint:      " << iter1->CRLpoint << endl;
-        }
-        std::cout << "-----------------------" << endl;
-    }
-    if (bVerify)
-    {
-        VERIFY_RESULT verification;
-        if (SignType == "cataloged")
-        {
-            VerifyCatalogAuthenticode(pwzFilePath, CataFile.c_str(),
-                revocation, verification);
-        }
-        else
-        {
-            VerifyEmbeddedAuthenticode(pwzFilePath, revocation,
-                verification);
-        }
-        std::cout << "verification.contentDigest: "
-            << verification.ContentDigest << endl;
-        std::cout << "verification.cmsSignature: "
-            << verification.CmsSignature << endl;
-        std::cout << "verification.certificateChain: "
-            << verification.CertificateChain << endl;
-        std::cout << "verification.timestamp: "
-            << verification.TimeStamp << endl;
-        std::cout << "verification.revocation: "
-            << verification.Revocation << endl;
-        std::cout << "verification.overall: "
-            << verification.Overall << endl;
-        if (verification.Overall == "invalid") return 0x03;
-        if (verification.Overall == "indeterminate") return 0x04;
-    }
-    return 0x00;
+    return status;
 }

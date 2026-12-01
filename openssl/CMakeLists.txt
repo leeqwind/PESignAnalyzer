@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(PESignAnalyzerOpenSSL VERSION 0.2.2 LANGUAGES CXX)
+project(PESignAnalyzerOpenSSL VERSION 0.3.0 LANGUAGES CXX)
 
 find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
 find_package(CURL 7.68 REQUIRED)
@@ -82,6 +82,7 @@ if(BUILD_TESTING)
     add_test(NAME cli_errors
         COMMAND ${CMAKE_COMMAND}
             -DEXECUTABLE=$<TARGET_FILE:PESignAnalyzerOpenSSL>
+            -DFIXTURE_TOOL=$<TARGET_FILE:pesign_verification_tests>
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_errors.cmake)
 endif()
 

@@ -9,6 +9,7 @@ void usage() {
     std::cout << "PESignAnalyzerOpenSSL " << pesign::version << "\n"
               << "Usage: PESignAnalyzerOpenSSL [options] <PE file>\n"
               << "Default: parse metadata and resolve local certificate chains; use --verify to validate.\n"
+              << "  --batch                     Analyze multiple files; --json writes one object per file.\n"
               << "  --json                      Print JSON.\n"
               << "  --verify                    Verify Authenticode.\n"
               << "  --strict-timestamps         Enforce all Microsoft ESS references; implies --verify.\n"
@@ -28,16 +29,50 @@ void usage() {
               << "  --                          Stop processing options.\n";
 }
 
+bool known_option(const std::string& argument) {
+    static const char* const flags[] = {"--", "--json", "--batch", "--help", "-h", "/?", "--version",
+        "-V", "--verify", "--strict-timestamps", "--embedded-only", "--no-system-roots", "--catalog",
+        "-c", "--catalog-dir", "--ca-file", "--ca-dir", "--crl-file", "--crl-dir", "--revocation-cache",
+        "--revocation", "--network-timeout"};
+    for (const auto* flag : flags) if (argument == flag) return true;
+    return argument.compare(0, 10, "--catalog=") == 0;
+}
+
+int analyze(const std::filesystem::path& file, const pesign::Options& settings, bool json) {
+    pesign::Analysis result;
+    try {
+        result = pesign::analyze_file(file, settings);
+    } catch (const pesign::ParseError& error) {
+        result.file = file.u8string();
+        result.signature_type = "unknown";
+        result.errors.push_back(error.what());
+        if (!json) {
+            std::cerr << "Error: " << result.file << ": " << error.what() << '\n';
+            return 3;
+        }
+    }
+    std::cout << (json ? pesign::to_json(result) : pesign::to_text(result)) << '\n';
+    if (!result.errors.empty()) return 3;
+    if (result.signatures.empty()) return 1;
+    if (settings.verify || settings.revocation != pesign::RevocationMode::none) {
+        if (result.verification.overall == "indeterminate") return 4;
+        if (result.verification.overall != "valid") return 3;
+    }
+    return 0;
+}
+
 template <typename Char>
 int run(int argc, Char** argv) {
     bool json = false;
     bool options = true;
     pesign::Options settings;
-    std::filesystem::path file;
+    bool batch = false;
+    std::vector<std::filesystem::path> paths;
     for (int i = 1; i < argc; ++i) {
         const auto utf8_argument = std::filesystem::path(argv[i]).u8string();
         const std::string argument(utf8_argument.begin(), utf8_argument.end());
         if (options && argument == "--") options = false;
+        else if (options && argument == "--batch") batch = true;
         else if (options && argument == "--json") json = true;
         else if (options && (argument == "--help" || argument == "-h" || argument == "/?")) {
             usage();
@@ -56,7 +91,7 @@ int run(int argc, Char** argv) {
             argument == "--catalog-dir" || argument == "--ca-file" || argument == "--ca-dir" ||
             argument == "--crl-file" || argument == "--crl-dir" || argument == "--revocation-cache" ||
             argument == "--revocation" || argument == "--network-timeout")) {
-            if (++i >= argc || !*argv[i]) {
+            if (++i >= argc || !*argv[i] || known_option(std::filesystem::path(argv[i]).u8string())) {
                 std::cerr << "Error: " << argument << " requires a value.\n"; return 2;
             }
             const std::filesystem::path value(argv[i]);
@@ -89,27 +124,25 @@ int run(int argc, Char** argv) {
         } else if (options && !argument.empty() && argument.front() == '-') {
             std::cerr << "Error: unknown option: " << argument << '\n';
             return 2;
-        } else if (!file.empty() || argument.empty()) {
-            std::cerr << "Error: exactly one nonempty input path is required.\n";
+        } else if (argument.empty()) {
+            std::cerr << "Error: input path is empty.\n";
             return 2;
-        } else file = std::filesystem::path(argv[i]);
+        } else paths.emplace_back(argv[i]);
     }
-    if (file.empty()) {
+    if (!batch && paths.size() > 1) { std::cerr << "Error: use --batch for multiple files.\n"; return 2; }
+    if (paths.empty()) {
         usage();
         return 2;
     }
     if (settings.embedded_only && (!settings.catalog.empty() || !settings.catalog_directories.empty())) {
         std::cerr << "Error: --embedded-only conflicts with catalog options.\n"; return 2;
     }
-    auto result = pesign::analyze_file(file, settings);
-    std::cout << (json ? pesign::to_json(result) : pesign::to_text(result)) << '\n';
-    if (!result.errors.empty()) return 3;
-    if (result.signatures.empty()) return 1;
-    if (settings.verify || settings.revocation != pesign::RevocationMode::none) {
-        if (result.verification.overall == "indeterminate") return 4;
-        if (result.verification.overall != "valid") return 3;
+    int status = 0;
+    for (const auto& path : paths) {
+        const int current = analyze(path, settings, json);
+        if (!status && current) status = current;
     }
-    return 0;
+    return status;
 }
 
 template <typename Char>

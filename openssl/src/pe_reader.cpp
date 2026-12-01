@@ -54,7 +54,7 @@ std::string record_label(std::size_t index) {
 } // namespace
 
 Analysis detail::parse_pe_metadata(const std::vector<std::uint8_t>& bytes,
-                                  const Options* chain_options) {
+                                  const AnalysisContext* chain_options) {
     const Reader reader(bytes);
     reader.require(0, 64, "DOS header");
     if (reader.u16(0) != 0x5a4d) {
@@ -210,7 +210,7 @@ std::vector<std::uint8_t> read_file(const std::filesystem::path& file, std::size
     // The filesystem path overload preserves native Unicode paths on Windows.
     std::ifstream input(file, std::ios::binary | std::ios::ate);
     if (!input) {
-        throw ParseError("Cannot open input file");
+        throw ParseError("Cannot open input file: " + file.u8string());
     }
     const std::streamoff file_size = input.tellg();
     if (file_size < 0) {

@@ -34,13 +34,13 @@ HttpResponse http_request(const std::string& url,
     std::size_t maximum_bytes = 16u * 1024u * 1024u);
 
 ChainResult verify_chain(X509* signer, STACK_OF(X509)* untrusted,
-    const Options& options, std::optional<std::time_t> signing_time, bool timestamp,
+    const AnalysisContext& options, std::optional<std::time_t> signing_time, bool timestamp,
     STACK_OF(X509_CRL)* embedded_crls = nullptr, bool rfc3161 = true);
 
 // Offline metadata only: ordered issuer signatures are checked, but validity,
 // purpose, trust and revocation are not. Status is built, partial or unavailable.
 ChainResult build_certificate_chain(X509* signer, STACK_OF(X509)* untrusted,
-    const Options& options);
+    const AnalysisContext& options);
 
 Certificate certificate_metadata(X509* certificate);
 
@@ -48,7 +48,7 @@ Certificate certificate_metadata(X509* certificate);
 // Verifies each parsed signer, including nested signatures, in place.
 void verify_pkcs7(const std::uint8_t* data, std::size_t size,
     std::size_t certificate_record, const std::vector<std::uint8_t>& pe,
-    const Options& options, Analysis& result, bool catalog = false);
+    const AnalysisContext& options, Analysis& result, bool catalog = false);
 
 bool catalog_content_contains(const std::uint8_t* data, std::size_t size,
     const std::vector<std::uint8_t>& digest);

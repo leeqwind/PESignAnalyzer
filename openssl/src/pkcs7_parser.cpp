@@ -749,7 +749,7 @@ void unsigned_attributes(PKCS7_SIGNER_INFO* signer, STACK_OF(X509)* bag,
 
 void parse_signature(Bytes bytes, std::size_t record, int parent, int parent_signer,
                      unsigned depth, Analysis& result, MetadataBudget& budget,
-                     const Options* chain_options) {
+                     const AnalysisContext* chain_options) {
     const std::string context = "certificate record " + std::to_string(record) +
         (parent >= 0 ? ", nested under signature " + std::to_string(parent) : std::string());
     if (!budget.active()) return;
@@ -829,9 +829,10 @@ Certificate certificate_metadata(X509* value) {
 }
 
 void parse_pkcs7(const std::uint8_t* data, std::size_t size,
-                 std::size_t certificate_record, Analysis& result, const Options* chain_options) {
+                 std::size_t certificate_record, Analysis& result, const AnalysisContext* chain_options) {
     MetadataBudget budget(result);
     parse_signature({data, size}, certificate_record, -1, -1, 0, result, budget, chain_options);
+    if (!result.signatures.empty() && result.signature_type == "none") result.signature_type = "embedded";
 }
 
 } // namespace pesign::detail

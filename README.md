@@ -22,7 +22,7 @@ PE parsing plus APIs from Kernel32, Crypt32, and Advapi32.
 
 ## Current status
 
-Current version: **1.3.0**
+Current version: **1.4.0**
 
 | Capability | Status |
 |---|---|
@@ -74,6 +74,7 @@ Usage: PESignAnalyzer.exe [options] <file>
 Options:
   -c, --catalog <file>  Use a specific catalog as fallback.
       --embedded-only   Require an embedded signature.
+      --batch           Analyze multiple input files in one process.
       --verify          Verify the Authenticode signature.
       --revocation <mode>
                         Revocation mode: none, cache, or online.
@@ -81,6 +82,12 @@ Options:
   -V, --version         Show version information and exit.
       --                Stop processing options.
 ```
+
+Use `PESignAnalyzer.exe --batch a.exe b.exe` to reuse the in-memory Catalog index.
+Each file has its own report. The process returns the first nonzero exit code. A
+specified Catalog must contain the file digest even in metadata mode. Native
+timestamps are UTC and redirected output is UTF-8. Exit 1 identifies an unsigned
+PE. Unreadable input, invalid PE format and an explicit Catalog mismatch return 3.
 
 The original metadata-only invocation remains supported:
 
@@ -139,9 +146,9 @@ as equivalent to `valid` in a strict security policy.
 | Code | Meaning |
 |---:|---|
 | `0` | Analysis or verification succeeded |
-| `1` | No readable signature was found |
+| `1` | Valid PE, no applicable signature |
 | `2` | Invalid command line |
-| `3` | Signature verification failed |
+| `3` | File, PE or catalog error, or failed signature verification |
 | `4` | Verification is indeterminate |
 
 ## Building
@@ -180,7 +187,7 @@ neither required nor linked.
 
 Pushing a new `v*` tag runs `.github/workflows/release.yml`. To rebuild an existing
 tag, open Actions → Release analyzers → Run workflow, select `master`, and enter
-the tag, or run `gh workflow run release.yml --ref master -f tag=v1.3.0`.
+the tag, or run `gh workflow run release.yml --ref master -f tag=v1.4.0`.
 Both native Windows architectures and all four OpenSSL builds must pass before
 the six archives and their SHA-256 files are uploaded to the Release. Native
 archives also run the smoke suite after extraction. Build provenance is recorded

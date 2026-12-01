@@ -1,4 +1,5 @@
 #include "verification_internal.h"
+#include "shared/catalog_index.h"
 
 #include <openssl/asn1.h>
 #include <openssl/objects.h>
@@ -61,30 +62,33 @@ std::string utf8(const std::filesystem::path& path) {
     const auto bytes = path.u8string();
     return std::string(bytes.begin(), bytes.end());
 }
-std::vector<std::vector<std::uint8_t>> candidate_digests(const std::vector<std::uint8_t>& pe) {
+std::vector<std::vector<std::uint8_t>> candidate_digests(const std::vector<std::uint8_t>& pe, const AnalysisContext& context) {
     std::vector<std::vector<std::uint8_t>> digests;
-    for (const auto* id : {"2.16.840.1.101.3.4.2.1", "1.3.14.3.2.26",
-                           "2.16.840.1.101.3.4.2.2", "2.16.840.1.101.3.4.2.3"})
-        digests.push_back(authenticode_digest(pe, id));
+    static const std::vector<std::string> algorithms = {"2.16.840.1.101.3.4.2.1", "1.3.14.3.2.26",
+        "2.16.840.1.101.3.4.2.2", "2.16.840.1.101.3.4.2.3"};
+    compute_image_digests(pe, algorithms, context.digests);
+    for (const auto& oid : algorithms) digests.push_back(context.digests.at(oid));
     return digests;
 }
-bool contains_digest(const std::vector<std::uint8_t>& catalog,
-                     const std::vector<std::vector<std::uint8_t>>& digests) {
-    bool possible = false;
-    for (const auto& digest : digests)
-        if (std::search(catalog.begin(), catalog.end(), digest.begin(), digest.end()) != catalog.end()) {
-            possible = true; break;
-        }
-    if (!possible) return false;
+bool visit_members(View encoded, const pesign_catalog::VisitMember& visit);
+
+bool read_members(const std::vector<std::uint8_t>& catalog, const pesign_catalog::VisitMember& visit) {
+    if (catalog.empty()) return false;
     const auto* cursor = catalog.data();
     std::unique_ptr<PKCS7, decltype(&PKCS7_free)> message(
         d2i_PKCS7(nullptr, &cursor, static_cast<long>(catalog.size())), PKCS7_free);
     if (!message || !std::all_of(cursor, catalog.data() + catalog.size(), [](std::uint8_t byte) {return byte == 0;}))
         return false;
-    const View value = content(message.get());
-    for (const auto& digest : digests)
-        if (catalog_content_contains(value.data, value.size, digest)) return true;
-    return false;
+    return visit_members(content(message.get()), visit);
+}
+bool contains_digest(const std::vector<std::uint8_t>& catalog,
+                     const std::vector<std::vector<std::uint8_t>>& digests) {
+    bool found = false;
+    const bool valid = read_members(catalog, [&](const std::uint8_t* bytes, std::size_t size) {
+        for (const auto& digest : digests)
+            if (size == digest.size() && std::equal(digest.begin(), digest.end(), bytes)) found = true;
+    });
+    return valid && found;
 }
 std::vector<std::filesystem::path> search_directories(const Options& options, bool has_file) {
     auto directories = options.catalog_directories;
@@ -106,12 +110,12 @@ std::vector<std::filesystem::path> search_directories(const Options& options, bo
     return directories;
 }
 std::filesystem::path discover(const std::vector<std::uint8_t>& pe,
-    const Options& options, bool has_file, Analysis& result) {
+    const AnalysisContext& options, bool has_file, Analysis& result, std::vector<std::uint8_t>& matched) {
     auto directories = search_directories(options, has_file);
     if (directories.empty()) return {};
     std::vector<std::vector<std::uint8_t>> digests;
     try {
-        digests = candidate_digests(pe);
+        digests = candidate_digests(pe, options);
     } catch (const ParseError& error) {
         result.warnings.push_back(std::string("Catalog lookup skipped: ") + error.what());
         return {};
@@ -132,20 +136,30 @@ std::filesystem::path discover(const std::vector<std::uint8_t>& pe,
             if (extension != ".cat" || !seen.insert(iterator->path()).second) continue;
             if (++inspected > 100000) {result.errors.push_back("Catalog scan exceeds 100000-file limit"); return {};}
             try {
-                if (contains_digest(read_file(iterator->path(), 64u * 1024u * 1024u), digests)) return iterator->path();
+                static pesign_catalog::Index index;
+                std::vector<std::uint8_t> payload;
+                const auto& path = iterator->path();
+                const bool possible = index.candidate(path.native(), digests, [&](const pesign_catalog::VisitMember& visit) {
+                    payload = read_file(path, 64u * 1024u * 1024u);
+                    return read_members(payload, visit);
+                });
+                if (!possible) continue;
+                if (payload.empty()) payload = read_file(path, 64u * 1024u * 1024u);
+                if (contains_digest(payload, digests)) {
+                    matched = std::move(payload);
+                    return path;
+                }
             } catch (const ParseError&) { /* An unrelated malformed catalog is not a match. */ }
         }
     }
     return {};
 }
-} // namespace
 
-bool catalog_content_contains(const std::uint8_t* data, std::size_t size,
-                              const std::vector<std::uint8_t>& digest) {
-    if (!data || !size || digest.empty()) return false;
+bool visit_members(View encoded, const pesign_catalog::VisitMember& visit) {
+    if (!encoded.data || !encoded.size) return false;
     Element root, field;
     std::size_t cursor = 0;
-    if (!next({data,size}, cursor, root) || root.tag != 0x30 || cursor != size) return false;
+    if (!next(encoded, cursor, root) || root.tag != 0x30 || cursor != encoded.size) return false;
     cursor = 0;
     if (!next(root.body, cursor, field)) return false;
     if (field.tag == 2 && !next(root.body, cursor, field)) return false; // Optional version.
@@ -173,31 +187,43 @@ bool catalog_content_contains(const std::uint8_t* data, std::size_t size,
         algorithm == "2.16.840.1.101.3.4.2.1" ? 32 :
         algorithm == "2.16.840.1.101.3.4.2.2" ? 48 :
         algorithm == "2.16.840.1.101.3.4.2.3" ? 64 : 0;
-    if (!catalog_algorithm && (!expected || expected != digest.size())) return false;
+    if (!catalog_algorithm && !expected) return false;
     if (!next(root.body, cursor, field) || field.tag != 0x30) return false; // CTLEntries.
     if (cursor < root.body.size) {
         Element extensions;
         if (!next(root.body, cursor, extensions) || extensions.tag != 0xa0 || cursor != root.body.size) return false;
     }
-    bool match = false;
     std::size_t entries_cursor = 0, entries = 0;
     while (entries_cursor < field.body.size) {
         Element entry, identifier, attributes;
         if (++entries > 100000 || !next(field.body, entries_cursor, entry) || entry.tag != 0x30) return false;
         std::size_t entry_cursor = 0;
-        if (!next(entry.body, entry_cursor, identifier) || identifier.tag != 4 ||
-            !next(entry.body, entry_cursor, attributes) || attributes.tag != 0x31 ||
-            entry_cursor != entry.body.size) return false;
+        if (!next(entry.body, entry_cursor, identifier) || identifier.tag != 4) return false;
+        if (entry_cursor < entry.body.size &&
+            (!next(entry.body, entry_cursor, attributes) || attributes.tag != 0x31 ||
+             entry_cursor != entry.body.size)) return false;
         // Only CTLEntry subjectIdentifier may match; unrelated OCTET STRINGs
         // in attributes, certificates or unsigned data can never satisfy this.
-        if (identifier.body.size == digest.size() &&
-            std::equal(digest.begin(), digest.end(), identifier.body.data)) match = true;
+        const auto size = identifier.body.size;
+        if (size != 20 && size != 32 && size != 48 && size != 64) continue;
+        if (catalog_algorithm || size == expected) visit(identifier.body.data, size);
     }
-    return match;
+    return true;
+}
+} // namespace
+
+bool catalog_content_contains(const std::uint8_t* data, std::size_t size,
+                              const std::vector<std::uint8_t>& digest) {
+    bool found = false;
+    const bool valid = visit_members({data, size}, [&](const std::uint8_t* bytes, std::size_t length) {
+        if (length == digest.size() && std::equal(digest.begin(), digest.end(), bytes)) found = true;
+    });
+    return valid && found;
 }
 
 Analysis analyze_with_options(const std::vector<std::uint8_t>& bytes,
-    const std::filesystem::path& file, const Options& options) {
+    const std::filesystem::path& file, const Options& settings) {
+    const AnalysisContext options(settings);
     if (options.embedded_only && (!options.catalog.empty() || !options.catalog_directories.empty()))
         throw ParseError("embedded_only conflicts with catalog options");
     if (options.network_timeout_seconds == 0 || options.network_timeout_seconds > 300)
@@ -217,9 +243,20 @@ Analysis analyze_with_options(const std::vector<std::uint8_t>& bytes,
         }
     } else if (result.errors.empty() && !options.embedded_only) {
         auto catalog = options.catalog;
-        if (catalog.empty()) catalog = discover(bytes, options, !file.empty(), result);
+        std::vector<std::uint8_t> payload;
+        if (catalog.empty()) catalog = discover(bytes, options, !file.empty(), result, payload);
+        else {
+            payload = read_file(catalog, 64u * 1024u * 1024u);
+            if (!contains_digest(payload, candidate_digests(bytes, options))) {
+                result.errors.push_back("Input file is not a member of the specified catalog: " + utf8(catalog));
+                if (verify) {
+                    result.verification.content_digest = "invalid";
+                    result.verification.overall = "invalid";
+                }
+                return result;
+            }
+        }
         if (!catalog.empty()) {
-            const auto payload = read_file(catalog, 64u * 1024u * 1024u);
             result.catalog_file = utf8(catalog);
             parse_pkcs7(payload.data(), payload.size(), 0, result, &options);
             if (!result.signatures.empty()) {

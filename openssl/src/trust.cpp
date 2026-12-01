@@ -966,8 +966,30 @@ std::string check_revocation(X509* certificate, X509* issuer, X509_STORE* store,
 
 } // namespace
 
+struct TrustSources {
+    Handle<X509_STORE, X509_STORE_free> store{X509_STORE_new(), X509_STORE_free};
+    CertStack intermediates = certificate_stack();
+    std::set<std::string> distrusted;
+    std::vector<std::string> details;
+};
+
+static const TrustSources& trust_sources(const AnalysisContext& options, bool timestamp, bool metadata) {
+    auto& slot = options.trust[metadata ? 0 : timestamp ? 2 : 1];
+    if (!slot) {
+        auto sources = std::make_shared<TrustSources>();
+        if (sources->store && sources->intermediates) {
+            load_certificate_store(sources->store.get(), options, sources->details, sources->distrusted,
+                timestamp, metadata);
+            std::set<std::string> seen;
+            load_intermediate_candidates(sources->intermediates.get(), seen, options, timestamp, sources->distrusted);
+        }
+        slot = std::move(sources);
+    }
+    return *slot;
+}
+
 ChainResult build_certificate_chain(X509* signer, STACK_OF(X509)* untrusted,
-    const Options& options) {
+    const AnalysisContext& options) {
     ChainResult result;
     result.status = "unavailable";
     if (!signer) {
@@ -975,18 +997,20 @@ ChainResult build_certificate_chain(X509* signer, STACK_OF(X509)* untrusted,
         detail(result.details, "Signer certificate is missing");
         return result;
     }
-    Handle<X509_STORE, X509_STORE_free> store(X509_STORE_new(), X509_STORE_free);
+    const auto& sources = trust_sources(options, false, true);
+    const auto& store = sources.store;
+    result.details = sources.details;
     Handle<X509_STORE_CTX, X509_STORE_CTX_free> context(X509_STORE_CTX_new(), X509_STORE_CTX_free);
     auto candidates = certificate_stack();
-    if (!store || !context || !candidates) {
+    if (!store || !sources.intermediates || !context || !candidates) {
         detail(result.details, "Cannot allocate OpenSSL certificate chain builder");
         return result;
     }
-    std::set<std::string> distrusted, seen;
-    load_certificate_store(store.get(), options, result.details, distrusted, false, true);
+    std::set<std::string> seen;
     for (int index = 0; index < sk_X509_num(untrusted); ++index)
         append_candidate(candidates.get(), seen, sk_X509_value(untrusted, index));
-    load_intermediate_candidates(candidates.get(), seen, options, false, distrusted);
+    for (int i = 0; i < sk_X509_num(sources.intermediates.get()); ++i)
+        append_candidate(candidates.get(), seen, sk_X509_value(sources.intermediates.get(), i));
     if (X509_STORE_CTX_init(context.get(), store.get(), signer, candidates.get()) != 1) {
         detail(result.details, "Cannot initialize OpenSSL certificate chain builder");
         ERR_clear_error();
@@ -1109,7 +1133,7 @@ ChainResult build_certificate_chain(X509* signer, STACK_OF(X509)* untrusted,
 }
 
 ChainResult verify_chain(X509* signer, STACK_OF(X509)* untrusted,
-    const Options& options, std::optional<std::time_t> signing_time, bool timestamp,
+    const AnalysisContext& options, std::optional<std::time_t> signing_time, bool timestamp,
     STACK_OF(X509_CRL)* embedded_crls, bool rfc3161) {
     ChainResult result;
     result.revocation = options.revocation == RevocationMode::none ? "not_checked" : "unknown";
@@ -1118,15 +1142,16 @@ ChainResult verify_chain(X509* signer, STACK_OF(X509)* untrusted,
         detail(result.details, "Signer certificate is missing");
         return result;
     }
-    Handle<X509_STORE, X509_STORE_free> store(X509_STORE_new(), X509_STORE_free);
+    const auto& sources = trust_sources(options, timestamp, false);
+    const auto& store = sources.store;
+    result.details = sources.details;
     Handle<X509_STORE_CTX, X509_STORE_CTX_free> context(X509_STORE_CTX_new(), X509_STORE_CTX_free);
-    if (!store || !context) {
+    if (!store || !sources.intermediates || !context) {
         result.status = "error";
         detail(result.details, "Cannot allocate OpenSSL certificate verifier");
         return result;
     }
-    std::set<std::string> distrusted;
-    load_certificate_store(store.get(), options, result.details, distrusted, timestamp);
+    const auto& distrusted = sources.distrusted;
     std::vector<Crl> local_crls;
     if (options.revocation != RevocationMode::none) {
         for (int index = 0; index < sk_X509_CRL_num(embedded_crls) && local_crls.size() < 256; ++index) {
@@ -1153,7 +1178,8 @@ ChainResult verify_chain(X509* signer, STACK_OF(X509)* untrusted,
         return append_candidate(candidates.get(), seen, certificate);
     };
     for (int index = 0; index < sk_X509_num(untrusted); ++index) append(sk_X509_value(untrusted, index));
-    load_intermediate_candidates(candidates.get(), seen, options, timestamp, distrusted);
+    for (int i = 0; i < sk_X509_num(sources.intermediates.get()); ++i)
+        append_candidate(candidates.get(), seen, sk_X509_value(sources.intermediates.get(), i));
     std::time_t now = options.verification_time ? options.verification_time : std::time(nullptr);
     const auto check_time = signing_time.value_or(now);
     RetrievalBudget budget{0, std::chrono::steady_clock::now() +

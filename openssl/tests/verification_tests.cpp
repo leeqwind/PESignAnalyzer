@@ -67,11 +67,11 @@ void complete_metadata_chain(const pesign::Signer& signer, const Fixtures& fixtu
     require(root.crl_distribution_points == std::vector<std::string>{"http://127.0.0.1:1/offline.crl"},
             std::string(context) + ": root CRL metadata missing");
 }
-Bytes ctl(const Bytes& digest) {
+Bytes ctl(const Bytes& digest, bool include_attributes = true) {
     const auto usage = tlv(0x30, oid("1.3.6.1.4.1.311.12.1.1"));
     const auto time = tlv(0x17, Bytes{'2','6','0','1','0','2','0','3','0','4','0','5','Z'});
     const auto algorithm = tlv(0x30, concat(oid("2.16.840.1.101.3.4.2.1"), Bytes{0x05,0x00}));
-    const auto member = tlv(0x30, concat(tlv(0x04, digest), tlv(0x31, {})));
+    const auto member = tlv(0x30, concat(tlv(0x04, digest), include_attributes ? tlv(0x31, {}) : Bytes{}));
     return tlv(0x30, concat(concat(concat(usage, time), algorithm), tlv(0x30, member)));
 }
 P7 catalog(const Fixtures& fixtures, const Bytes& member) {
@@ -164,6 +164,23 @@ int run(int argc, Char** argv) {
             export_online(std::filesystem::path(argv[2]), std::filesystem::path(argv[3]).u8string());
             return 0;
         }
+        if (argc == 3 && std::filesystem::path(argv[1]).u8string() == "--export-regression") {
+            const std::filesystem::path dir(argv[2]);
+            std::filesystem::create_directories(dir);
+            Fixtures fixtures;
+            const Bytes suffix{'o','v','e','r','l','a','y','!'};
+            const auto pe = image();
+            const auto content = indirect_data(image_hash(concat(pe, suffix)));
+            auto message = signed_data(content);
+            signer(message.get(), fixtures.code.get(), fixtures.signer_key.get(), content_bytes(content));
+            ssl_check(PKCS7_add_certificate(message.get(), fixtures.intermediate.get()) == 1, "issuer");
+            write(dir / "signed-overlay.pe", concat(attach(pe, message.get()), suffix));
+            write(dir / "unsigned.pe", pe);
+            auto member = signed_catalog(fixtures, ctl(image_hash(pe)));
+            write(dir / "member.cat", der(member.get(), i2d_PKCS7));
+            pem(dir / "root.pem", fixtures.root.get());
+            return 0;
+        }
         require(argc == 1, "unsupported verification test arguments");
         Fixtures fixtures;
         const std::vector<std::pair<const char*, std::function<void()>>> tests{
@@ -178,6 +195,7 @@ int run(int argc, Char** argv) {
                     const auto signed_bytes = attach(bytes, p7.get(), plus);
                     require(pesign::authenticode_digest(signed_bytes, "2.16.840.1.101.3.4.2.1") == image_hash(bytes, plus),
                             "certificate table must be excluded from image digest");
+                    require(pesign::analyze_bytes(signed_bytes).signature_type == "embedded", "byte API type");
                     valid(pesign::analyze_bytes(signed_bytes, options(fixtures)), "real signed PE");
                 }
             }},
@@ -705,6 +723,10 @@ int run(int argc, Char** argv) {
                 const auto unsigned_image = image();
                 auto p7 = catalog(fixtures, image_hash(unsigned_image));
                 write(opts.catalog, der(p7.get(), i2d_PKCS7));
+                auto metadata = opts;
+                metadata.verify = false;
+                require(pesign::analyze_bytes(unsigned_image, metadata).signature_type == "cataloged",
+                        "explicit member missing in metadata");
                 const auto member = pesign::analyze_bytes(unsigned_image, opts);
                 valid(member, "catalog member");
                 require(member.signature_type == "cataloged", "catalog source not recorded");
@@ -712,6 +734,9 @@ int run(int argc, Char** argv) {
                 other.front() ^= 1;
                 auto wrong = catalog(fixtures, other);
                 write(opts.catalog, der(wrong.get(), i2d_PKCS7));
+                const auto unmatched = pesign::analyze_bytes(unsigned_image, metadata);
+                require(unmatched.signature_type == "none" && unmatched.signatures.empty() && !unmatched.errors.empty(),
+                        "unrelated catalog supplied metadata");
                 const auto missing = pesign::analyze_bytes(unsigned_image, opts);
                 require(missing.verification.overall != "valid", "catalog without image membership was accepted");
                 auto* primary = sk_PKCS7_SIGNER_INFO_value(p7->d.sign->signer_info, 0);
@@ -815,6 +840,9 @@ int run(int argc, Char** argv) {
                 opts.catalog = fixtures.directory / "microsoft.cat";
                 const auto sha1_member = image_hash(image(), false, EVP_sha1());
                 const auto sha256_member = image_hash(image());
+                auto without_attributes = signed_catalog(fixtures, ctl(sha256_member, false));
+                write(opts.catalog, der(without_attributes.get(), i2d_PKCS7));
+                valid(pesign::analyze_bytes(image(), opts), "catalog member with omitted attributes");
                 auto v1 = signed_catalog(fixtures, microsoft_ctl({sha1_member}, false));
                 write(opts.catalog, der(v1.get(), i2d_PKCS7));
                 valid(pesign::analyze_bytes(image(), opts), "Microsoft v1 catalog");
@@ -842,6 +870,22 @@ int run(int argc, Char** argv) {
                 const auto result = pesign::analyze_file(image_file, opts);
                 valid(result, "catalog discovery");
                 require(!result.catalog_file.empty(), "discovered catalog path not reported");
+                const auto path = directory / "matching.cat";
+                const auto modified = std::filesystem::last_write_time(path);
+                const auto replace_catalog = [&](PKCS7* replacement) {
+                    const auto pending = directory / "pending.tmp";
+                    write(pending, der(replacement, i2d_PKCS7));
+                    std::filesystem::last_write_time(pending, modified);
+                    std::filesystem::remove(path);
+                    std::filesystem::rename(pending, path);
+                };
+                auto unrelated = catalog(fixtures, Bytes(32, 0x44));
+                replace_catalog(unrelated.get());
+                const auto missing = pesign::analyze_bytes(image(), opts);
+                require(missing.signatures.empty() && missing.catalog_file.empty(),
+                        "replaced catalog retained its previous membership");
+                replace_catalog(p7.get());
+                valid(pesign::analyze_bytes(image(), opts), "cached miss after same-path catalog replacement");
                 opts.embedded_only = true;
                 bool conflict_rejected = false;
                 try {

@@ -40,158 +40,52 @@ BOOL MyCryptMsgGetParam(
     return TRUE;
 }
 
-CONST UCHAR SG_ProtoCoded[] = {
-    0x30, 0x82,
-};
-
-CONST UCHAR SG_SignedData[] = {
-    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02,
-};
-
-#define XCH_WORD_LITEND(num) \
-    (WORD)(((((WORD)num) & 0xFF00) >> 8) | ((((WORD)num) & 0x00FF) << 8))
-
-#define _8BYTE_ALIGN(offset, base) \
-    (((offset + base + 7) & ~((ULONG_PTR)0x7)) - (base & ~((ULONG_PTR)0x7)))
-
-// https://msdn.microsoft.com/zh-cn/library/windows/desktop/aa374890(v=vs.85).aspx
-BOOL GetNestedSignerInfo(
-    CONST PSIGNDATA_HANDLE AuthSignData,
-    std::list<SIGNDATA_HANDLE> & NestedChain
-) {
-    BOOL        bSucceed    = FALSE;
-    BOOL        bReturn     = FALSE;
-    HCRYPTMSG   hNestedMsg  = NULL;
-    PBYTE       pbCurrData  = NULL;
-    PBYTE       pbNextData  = NULL;
-    DWORD       n           = 0x00;
-    DWORD       cbCurrData  = 0x00;
-    DWORD       cbRemaining = 0x00;
-
-    if (!AuthSignData || !AuthSignData->pSignerInfo)
-    {
-        return FALSE;
+BOOL AppendMessageSigners(HCRYPTMSG message, HCERTSTORE store, std::list<SIGNDATA_HANDLE>& chain) {
+    DWORD count = 0, size = sizeof(count);
+    if (!CryptMsgGetParam(message, CMSG_SIGNER_COUNT_PARAM, 0, &count, &size) ||
+        count == 0 || count > 1024 - chain.size()) return FALSE;
+    for (DWORD index = 0; index < count; ++index) {
+        SIGNDATA_HANDLE signer = {};
+        if (!MyCryptMsgGetParam(message, CMSG_SIGNER_INFO_PARAM, index,
+            (PVOID*)&signer.pSignerInfo, &signer.dwObjSize)) return FALSE;
+        signer.hCertStoreHandle = CertDuplicateStore(store);
+        if (!signer.hCertStoreHandle) { LocalFree(signer.pSignerInfo); return FALSE; }
+        chain.push_back(signer);
     }
-    __try
-    {
-        // Traverse and look for a nested signature.
-        for (n = 0; n < AuthSignData->pSignerInfo->UnauthAttrs.cAttr; n++)
-        {
-            if (!lstrcmpA(AuthSignData->pSignerInfo->UnauthAttrs.rgAttr[n].pszObjId,
-                szOID_NESTED_SIGNATURE))
-            {
-                break;
-            }
-        }
-        // Cannot find a nested signature attribute.
-        if (n >= AuthSignData->pSignerInfo->UnauthAttrs.cAttr)
-        {
-            bSucceed = FALSE;
-            __leave;
-        }
-        PCRYPT_ATTRIBUTE pNestedAttr =
-            &AuthSignData->pSignerInfo->UnauthAttrs.rgAttr[n];
-        if (!pNestedAttr->rgValue || pNestedAttr->cValue == 0)
-        {
-            __leave;
-        }
-        for (DWORD valueIndex = 0; valueIndex < pNestedAttr->cValue; valueIndex++)
-        {
-            pbCurrData = pNestedAttr->rgValue[valueIndex].pbData;
-            cbRemaining = pNestedAttr->rgValue[valueIndex].cbData;
-            if (!pbCurrData)
-            {
-                continue;
-            }
-            // Nested signatures can be stored side by side with 8-byte
-            // alignment. Never read beyond the current attribute value.
-            while (cbRemaining > 0)
-            {
-                SIGNDATA_HANDLE NestedHandle = { 0 };
-                const DWORD cbHeader = 6 + sizeof(SG_SignedData);
-                if (cbRemaining < cbHeader ||
-                    memcmp(pbCurrData, SG_ProtoCoded, sizeof(SG_ProtoCoded)) ||
-                    memcmp(pbCurrData + 6, SG_SignedData, sizeof(SG_SignedData)))
-                {
-                    break;
-                }
+    return TRUE;
+}
 
-                cbCurrData = ((DWORD)pbCurrData[2] << 8) |
-                    (DWORD)pbCurrData[3];
-                if (cbCurrData > MAXDWORD - 4)
-                {
-                    break;
-                }
-                cbCurrData += 4;
-                if (cbCurrData > cbRemaining)
-                {
-                    break;
-                }
-
-                if (hNestedMsg)
-                {
-                    CryptMsgClose(hNestedMsg);
-                    hNestedMsg = NULL;
-                }
-                hNestedMsg = CryptMsgOpenToDecode(
-                    X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
-                    0, 0, 0, NULL, 0
-                );
-                if (!hNestedMsg)
-                {
-                    __leave;
-                }
-
-                bReturn = CryptMsgUpdate(hNestedMsg, pbCurrData,
-                    cbCurrData, TRUE);
-                if (bReturn)
-                {
-                    bReturn = MyCryptMsgGetParam(hNestedMsg,
-                        CMSG_SIGNER_INFO_PARAM,
-                        0,
-                        (PVOID *)&NestedHandle.pSignerInfo,
-                        &NestedHandle.dwObjSize
-                    );
-                }
-                if (bReturn && NestedHandle.pSignerInfo)
-                {
-                    NestedHandle.hCertStoreHandle = CertOpenStore(
-                        CERT_STORE_PROV_MSG,
-                        PKCS_7_ASN_ENCODING | X509_ASN_ENCODING,
-                        0, 0, hNestedMsg
-                    );
-                    if (NestedHandle.hCertStoreHandle)
-                    {
-                        bSucceed = TRUE;
-                        NestedChain.push_back(NestedHandle);
-                    }
-                    else
-                    {
-                        LocalFree(NestedHandle.pSignerInfo);
+BOOL GetNestedSignerInfo(const PSIGNDATA_HANDLE parent, std::list<SIGNDATA_HANDLE>& chain) {
+    if (!parent || !parent->pSignerInfo) return FALSE;
+    const CRYPT_ATTRIBUTES& attributes = parent->pSignerInfo->UnauthAttrs;
+    for (DWORD i = 0; i < attributes.cAttr; ++i) {
+        const CRYPT_ATTRIBUTE& attribute = attributes.rgAttr[i];
+        if (!attribute.pszObjId || strcmp(attribute.pszObjId, szOID_NESTED_SIGNATURE)) continue;
+        for (DWORD j = 0; j < attribute.cValue; ++j) {
+            const CRYPT_ATTR_BLOB& value = attribute.rgValue[j];
+            DWORD offset = 0;
+            while (offset < value.cbData) {
+                DWORD start = offset, length = 0;
+                BYTE tag = 0;
+                const BYTE* body = NULL;
+                if (!ReadDERElement(value.pbData, value.cbData, offset, tag, body, length) || tag != 0x30) return FALSE;
+                HCRYPTMSG message = CryptMsgOpenToDecode(MY_ENCODING, 0, 0, 0, NULL, NULL);
+                if (!message) return FALSE;
+                BOOL ok = FALSE;
+                if (CryptMsgUpdate(message, value.pbData + start, offset - start, TRUE)) {
+                    HCERTSTORE store = CertOpenStore(CERT_STORE_PROV_MSG, MY_ENCODING, 0, 0, message);
+                    if (store) {
+                        ok = AppendMessageSigners(message, store, chain);
+                        CertCloseStore(store, 0);
                     }
                 }
-
-                if (cbRemaining == cbCurrData)
-                {
-                    break;
-                }
-                ULONG_PTR cbAdvance = _8BYTE_ALIGN(cbCurrData,
-                    (ULONG_PTR)pbCurrData);
-                if (cbAdvance < cbCurrData || cbAdvance > cbRemaining)
-                {
-                    break;
-                }
-                pbNextData = pbCurrData + cbAdvance;
-                cbRemaining -= (DWORD)cbAdvance;
-                pbCurrData = pbNextData;
+                CryptMsgClose(message);
+                if (!ok) return FALSE;
+                while (offset < value.cbData && value.pbData[offset] == 0) ++offset;
             }
         }
     }
-    __finally
-    {
-        if (hNestedMsg) CryptMsgClose(hNestedMsg);
-    }
-    return bSucceed;
+    return TRUE;
 }
 
 // http://support.microsoft.com/kb/323809
@@ -281,7 +175,7 @@ std::string TimeToString(
         FileTimeToSystemTime(pftIn, &st);
         pstIn = &st;
     }
-    _snprintf_s(szBuffer, 256, "%04u/%02u/%02u %02u:%02u:%02u",
+    _snprintf_s(szBuffer, 256, "%04u-%02u-%02uT%02u:%02u:%02uZ",
         pstIn->wYear,
         pstIn->wMonth,
         pstIn->wDay,
@@ -299,8 +193,7 @@ BOOL GetCounterSignerData(
     BOOL        bReturn  = FALSE;
     DWORD       n        = 0x00;
     DWORD       dwData   = 0x00;
-    FILETIME    lft, ft;
-    SYSTEMTIME  st;
+    FILETIME    ft;
 
     // Find szOID_RSA_signingTime OID.
     for (n = 0; n < SignerInfo->AuthAttrs.cAttr; n++)
@@ -329,9 +222,7 @@ BOOL GetCounterSignerData(
         return FALSE;
     }
     // Convert.
-    FileTimeToLocalFileTime(&ft, &lft);
-    FileTimeToSystemTime(&lft, &st);
-    CounterSign.TimeStamp = TimeToString(NULL, &st);
+    CounterSign.TimeStamp = TimeToString(&ft);
     return TRUE;
 }
 
@@ -534,8 +425,8 @@ BOOL GetGeneralizedTimeStamp(
     DWORD       dwPositionError = 0;
     DWORD       n               = 0;
     INT         iTypeError      = 0;
-    SYSTEMTIME  sst, lst;
-    FILETIME    fft, lft;
+    SYSTEMTIME  sst = {};
+    FILETIME    fft;
     CHAR        szBuffer[256]   = { 0 };
 
     ULONG wYear         = 0;
@@ -627,8 +518,6 @@ BOOL GetGeneralizedTimeStamp(
     {
         return FALSE;
     }
-    FileTimeToLocalFileTime(&fft, &lft);
-    FileTimeToSystemTime(&lft, &lst);
-    TimeStamp = TimeToString(NULL, &lst);
+    TimeStamp = TimeToString(&fft);
     return TRUE;
 }

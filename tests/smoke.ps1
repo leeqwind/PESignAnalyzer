@@ -85,17 +85,68 @@ if ($optionConflict.ExitCode -ne 2) {
     throw 'Conflicting catalog options did not return usage exit code 2.'
 }
 
-$readmePath = Join-Path $RepositoryRoot 'README.md'
-$unsigned = Invoke-Analyzer $readmePath
-if ($unsigned.ExitCode -eq 0) {
-    throw 'Unsigned input unexpectedly returned success.'
+$fixtures = Join-Path $PSScriptRoot 'fixtures'
+$signed = Join-Path $fixtures 'signed-overlay.pe'
+$member = Join-Path $fixtures 'unsigned.pe'
+$memberCatalog = Join-Path $fixtures 'member.cat'
+$fixed = Invoke-Arguments @('--verify', '--embedded-only', $signed)
+# The fixture root is intentionally absent from the system trust store.
+Assert-Match $fixed.Output 'verification\.contentDigest:\s+valid' 'Signed overlay digest mismatch.'
+Assert-Match $fixed.Output 'verification\.cmsSignature:\s+valid' 'Fixed signer verification failed.'
+Assert-Match $fixed.Output '(?m)^version:\s+V1\s*$' 'Incorrect CMS signer version.'
+$fixedCatalog = Invoke-Arguments @('--verify', '--catalog', $memberCatalog, $member)
+Assert-Match $fixedCatalog.Output 'signtype:\s+cataloged' 'Fixed catalog member not recognized.'
+Assert-Match $fixedCatalog.Output 'verification\.contentDigest:\s+valid' 'Fixed catalog membership mismatch.'
+$unrelated = Invoke-Arguments @('--catalog', $memberCatalog, $Executable)
+if ($unrelated.ExitCode -ne 3 -or $unrelated.Output -match 'signtype:\s+cataloged') {
+    throw "Unrelated catalog supplied signer metadata: $($unrelated.Output)"
 }
-Assert-Match $unsigned.Output 'signtype:\s+none' `
-    'Unsigned input was not reported as signtype none.'
+$missing = Invoke-Arguments @('--catalog', $memberCatalog, (Join-Path $fixtures 'absent.pe'))
+if ($missing.ExitCode -ne 3) { throw 'Missing input was classified as a catalog member.' }
+$swallowed = Invoke-Arguments @('--catalog', '--verify', $signed)
+if ($swallowed.ExitCode -ne 2) { throw 'Missing catalog path consumed --verify.' }
+$invalid = Invoke-Arguments @('--embedded-only', (Join-Path $RepositoryRoot 'README.md'))
+if ($invalid.ExitCode -ne 3) { throw 'Invalid PE did not report an input error.' }
+Assert-Match $invalid.Output 'Invalid PE format' 'Missing PE diagnostic.'
+$unsigned = Invoke-Arguments @('--embedded-only', '--', $member)
+if ($unsigned.ExitCode -ne 1) { throw 'Unsigned PE returned the wrong exit code.' }
+Assert-Match $unsigned.Output 'signtype:\s+none' 'Unsigned PE classification failed.'
 
-$endOfOptions = Invoke-Arguments @('--', $readmePath)
-if ($endOfOptions.ExitCode -ne 1) {
-    throw '-- did not preserve the unsigned-file analysis exit code.'
+$batch = Invoke-Arguments @('--batch', '--embedded-only', $member, (Join-Path $fixtures 'absent.pe'), $signed)
+if ($batch.ExitCode -ne 1 -or ([regex]::Matches($batch.Output, '(?m)^filepath:')).Count -ne 3) {
+    throw 'Batch analysis lost a report or failed to retain the first failing exit code.'
+}
+
+# Exercise multiple legal records independently of certificates installed on the host.
+$temporaryFile = Join-Path ([IO.Path]::GetTempPath()) ("PESignAnalyzer-{0}.pe" -f [guid]::NewGuid())
+try {
+    [byte[]]$pe = [IO.File]::ReadAllBytes($signed)
+    $nt = [BitConverter]::ToInt32($pe, 0x3c)
+    $optional = $nt + 24
+    $directories = if ([BitConverter]::ToUInt16($pe, $optional) -eq 0x10b) { 96 } else { 112 }
+    $security = $optional + $directories + 32
+    $offset = [BitConverter]::ToInt32($pe, $security)
+    $size = [BitConverter]::ToInt32($pe, $security + 4)
+    $end = $offset + $size
+    [byte[]]$twoRecords = $pe[0..($end - 1)] + $pe[$offset..($end - 1)] + $pe[$end..($pe.Length - 1)]
+    [BitConverter]::GetBytes([int]($size * 2)).CopyTo($twoRecords, $security + 4)
+    [IO.File]::WriteAllBytes($temporaryFile, $twoRecords)
+    $multi = Invoke-Arguments @('--embedded-only', $temporaryFile)
+    if ($multi.ExitCode -ne 0 -or ([regex]::Matches($multi.Output, '(?m)^version:\s+V1')).Count -ne 2) {
+        throw 'Signer metadata lost one of two certificate records.'
+    }
+
+    [byte[]]$plain = [IO.File]::ReadAllBytes($member)
+    [byte[]]$otherRecord = $plain + [byte[]](8, 0, 0, 0, 0, 2, 1, 0)
+    [BitConverter]::GetBytes([int]$plain.Length).CopyTo($otherRecord, $security)
+    [BitConverter]::GetBytes([int]8).CopyTo($otherRecord, $security + 4)
+    [IO.File]::WriteAllBytes($temporaryFile, $otherRecord)
+    $fallback = Invoke-Arguments @('--catalog', $memberCatalog, $temporaryFile)
+    if ($fallback.ExitCode -ne 0) { throw 'Non-PKCS certificate record prevented catalog fallback.' }
+    Assert-Match $fallback.Output 'signtype:\s+cataloged' 'Missing catalog fallback.'
+}
+finally {
+    if (Test-Path -LiteralPath $temporaryFile) { Remove-Item -LiteralPath $temporaryFile }
 }
 
 $embeddedCandidates = @(

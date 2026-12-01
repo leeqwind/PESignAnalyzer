@@ -10,7 +10,7 @@
 
 namespace pesign {
 
-inline constexpr const char* version = "0.2.2";
+inline constexpr const char* version = "0.3.0";
 
 class ParseError : public std::runtime_error {
 public:

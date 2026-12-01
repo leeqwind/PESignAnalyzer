@@ -1,0 +1,21 @@
+name: Native Windows analyzer
+
+on:
+  push:
+    paths: ['src/**', 'include/**', 'openssl/src/shared/**', 'tests/**', 'CMakeLists.txt', '.github/workflows/native.yml']
+  pull_request:
+    paths: ['src/**', 'include/**', 'openssl/src/shared/**', 'tests/**', 'CMakeLists.txt', '.github/workflows/native.yml']
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        architecture: [x64, Win32]
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -A ${{ matrix.architecture }}
+      - run: cmake --build build --config Release --parallel
+      - run: ctest --test-dir build -C Release --output-on-failure

@@ -2,7 +2,7 @@
 
 #include "analyzer/types.h"
 
-#define PESIGNANALYZER_VERSION "1.3.0"
+#define PESIGNANALYZER_VERSION "1.4.0"
 
 BOOL AnalyzeFileDigitalSignature(
     LPCWSTR filePath,

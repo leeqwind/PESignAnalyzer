@@ -17,7 +17,7 @@ PESignAnalyzer 是一个用于分析和验证 Windows PE 文件 Authenticode 签
 
 ## 当前进展
 
-当前版本：**1.3.0**
+当前版本：**1.4.0**
 
 | 功能 | 状态 |
 |---|---|
@@ -63,6 +63,7 @@ Usage: PESignAnalyzer.exe [options] <file>
 Options:
   -c, --catalog <file>  Use a specific catalog as fallback.
       --embedded-only   Require an embedded signature.
+      --batch           Analyze multiple input files in one process.
       --verify          Verify the Authenticode signature.
       --revocation <mode>
                         Revocation mode: none, cache, or online.
@@ -70,6 +71,11 @@ Options:
   -V, --version         Show version information and exit.
       --                Stop processing options.
 ```
+
+使用 `PESignAnalyzer.exe --batch a.exe b.exe` 可在同一进程复用 Catalog 索引。
+每个文件分别输出报告，进程返回遇到的第一个非零退出码。即使只读取元数据，显式
+Catalog 也必须包含输入文件的摘要。原生版时间统一为 UTC，重定向输出为 UTF-8。
+退出码 1 表示合法 PE 无签名。输入无法读取、PE 格式错误或显式 Catalog 不匹配返回 3。
 
 原有的仅分析元数据调用方式保持兼容：
 
@@ -127,9 +133,9 @@ Options:
 | 代码 | 含义 |
 |---:|---|
 | `0` | 分析或验证成功 |
-| `1` | 未找到可读取的签名 |
+| `1` | 合法 PE 未找到适用的签名 |
 | `2` | 命令行参数错误 |
-| `3` | 签名验证失败 |
+| `3` | 文件读取、PE 格式、Catalog 成员检查或签名验证失败 |
 | `4` | 验证结果无法确定 |
 
 ## 编译
@@ -165,7 +171,7 @@ MSBuild msvc\vs2015.vcxproj /p:Configuration=Release /p:Platform=Win32
 
 推送新的 `v*` tag 会运行 `.github/workflows/release.yml`。重建已有 tag 时，在
 Actions → Release analyzers → Run workflow 中选择 `master` 并填写 tag，或执行
-`gh workflow run release.yml --ref master -f tag=v1.3.0`。
+`gh workflow run release.yml --ref master -f tag=v1.4.0`。
 原生 Windows 两个架构及 OpenSSL 四个平台全部通过后，才会上传六个压缩包和
 各自的 SHA-256 校验文件。原生包还会在解压后再次运行冒烟测试。
 包内 `BUILD-INFO.json` 记录源码信息，仓库不再存放发布二进制。

@@ -2,9 +2,9 @@ name: OpenSSL analyzer
 
 on:
   push:
-    paths: ['openssl/**', '.github/workflows/openssl.yml']
+    paths: ['openssl/**', 'tests/fixtures/**', '.github/workflows/openssl.yml']
   pull_request:
-    paths: ['openssl/**', '.github/workflows/openssl.yml']
+    paths: ['openssl/**', 'tests/fixtures/**', '.github/workflows/openssl.yml']
   workflow_dispatch:
 
 jobs:

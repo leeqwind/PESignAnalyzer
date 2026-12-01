@@ -2,7 +2,10 @@
 
 #include "analyzer/analyzer.h"
 
+#include "../openssl/src/shared/pe_layout.h"
 #include <algorithm>
+#include <set>
+#include <stdexcept>
 #include <iostream>
 #include <map>
 #include <math.h>
@@ -32,6 +35,7 @@ static const ALG_ID CATALOG_HASH_ALGORITHMS[] = {
 };
 
 BOOL MyCryptMsgGetParam(HCRYPTMSG, DWORD, DWORD, PVOID *, DWORD *);
+BOOL AppendMessageSigners(HCRYPTMSG, HCERTSTORE, std::list<SIGNDATA_HANDLE>&);
 BOOL GetNestedSignerInfo(PSIGNDATA_HANDLE const, std::list<SIGNDATA_HANDLE> &);
 BOOL GetCounterSignerInfo(PCMSG_SIGNER_INFO, PCMSG_SIGNER_INFO *);
 std::string TimeToString(FILETIME *, SYSTEMTIME * = NULL);
@@ -39,16 +43,46 @@ BOOL GetCounterSignerData(PCMSG_SIGNER_INFO const, SIGN_COUNTER_SIGN &);
 BOOL ParseDERFindType(INT, PBYTE, DWORD, DWORD &, DWORD &, DWORD &, INT &);
 BOOL GetGeneralizedTimeStamp(PCMSG_SIGNER_INFO, std::string &);
 BOOL CalculateHashOfBytes(BYTE *, ALG_ID, DWORD, std::string &);
+BOOL GetMessageSignerInfo(HCRYPTMSG, HCERTSTORE, std::list<SIGN_NODE_INFO>&);
 BOOL GetSignerCertificateInfo(LPCWSTR, std::list<SIGN_NODE_INFO> &);
 
 BOOL ReadDERElement(const BYTE *, DWORD, DWORD &, BYTE &, const BYTE * &, DWORD &);
 ALG_ID DigestAlgorithmFromDEROID(const BYTE *, DWORD);
 BOOL ParseAuthenticodeDigest(const BYTE *, DWORD, ALG_ID &, std::vector<BYTE> &);
 
-BOOL FindCatalogMemberInDER(const BYTE *, DWORD, const std::vector<BYTE> &, DWORD = 0);
-BOOL CalculateAuthenticodeHash(LPCWSTR, ALG_ID, std::vector<BYTE> &);
+typedef std::vector<std::vector<BYTE> > CatalogDigests;
 
-BOOL FindCatalogForFile(LPCWSTR, std::wstring &);
+class PeImage {
+public:
+    explicit PeImage(LPCWSTR file);
+    ~PeImage();
+    BOOL pin_catalog(LPCWSTR path);
+    DWORD error;
+    size_t signature_count() const { return signatures.size(); }
+    BOOL open_signature(size_t index, HCRYPTMSG& message, HCERTSTORE& store) const;
+    BOOL hashes(const ALG_ID* algorithms, size_t count, CatalogDigests& result);
+private:
+    PeImage(const PeImage&);
+    PeImage& operator=(const PeImage&);
+    HANDLE handle, mapping, catalogHandle;
+    const BYTE* data;
+    pesign_image::HashLayout layout;
+    std::map<ALG_ID, std::vector<BYTE> > digests;
+    std::vector<pesign_image::HashLayout::Range> signatures;
+};
+
+BOOL OpenCatalogMessage(LPCWSTR, HCERTSTORE*, HCRYPTMSG*);
+BOOL CatalogMessageContains(HCRYPTMSG, const CatalogDigests&);
+BOOL CatalogContainsAnyDigest(LPCWSTR, const CatalogDigests&);
+BOOL FindCatalogForFile(const CatalogDigests&, std::wstring&);
+BOOL AnalyzePe(PeImage&, LPCWSTR, std::wstring&, std::string&, std::list<SIGN_NODE_INFO>&);
+BOOL VerifyEmbeddedPe(PeImage&, REVOCATION_MODE, VERIFY_RESULT&);
+BOOL VerifyCatalogPe(PeImage&, LPCWSTR, REVOCATION_MODE, VERIFY_RESULT&);
+std::string Utf8(LPCWSTR);
+void InitializeVerification(VERIFY_RESULT&);
+bool SelectTimeStamp(BOOL, const FILETIME&, const std::string&, FILETIME&, std::string&, std::string&);
+void MergeRevocationStatus(const std::string&, std::string&);
+void FinalizeVerification(VERIFY_RESULT&);
 
 using std::endl;
 using std::list;

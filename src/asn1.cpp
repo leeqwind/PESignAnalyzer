@@ -91,12 +91,17 @@ BOOL ParseAuthenticodeDigest(
     CONST BYTE *root = value;
     DWORD rootSize = valueSize;
     DWORD rootOffset = 0;
-    // Skip SpcAttributeTypeAndOptionalValue.
+    // Require SpcPeImageData in SpcAttributeTypeAndOptionalValue.
     if (!ReadDERElement(root, rootSize, rootOffset, tag, value, valueSize) ||
         tag != 0x30)
     {
         return FALSE;
     }
+    static const BYTE peImageOid[] = {0x2b,0x06,0x01,0x04,0x01,0x82,0x37,0x02,0x01,0x0f};
+    DWORD field = 0, oidSize = 0;
+    const BYTE* oid = NULL;
+    if (!ReadDERElement(value, valueSize, field, tag, oid, oidSize) || tag != 0x06 ||
+        oidSize != sizeof(peImageOid) || memcmp(oid, peImageOid, oidSize)) return FALSE;
     // Decode DigestInfo.
     if (!ReadDERElement(root, rootSize, rootOffset, tag, value, valueSize) ||
         tag != 0x30 || rootOffset != rootSize)

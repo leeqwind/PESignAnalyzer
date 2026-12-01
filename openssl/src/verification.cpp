@@ -411,7 +411,7 @@ bool check_ess(CMS_SignerInfo* signer, const ChainResult& verified_chain, bool o
 }
 
 TimestampResult rfc3161(Bytes raw, Bytes original_signature, STACK_OF(X509)* additional_certificates,
-                        const Options& options, bool enforce_all_ess) {
+                        const AnalysisContext& options, bool enforce_all_ess) {
     TimestampResult result;
     const auto fail = [&result](const char* message) { result.details.push_back(message); return result; };
     if (!raw.data || !raw.size || raw.size > max_payload || raw.size > LONG_MAX) return fail("Invalid RFC3161 token payload");
@@ -507,7 +507,7 @@ TimestampResult rfc3161(Bytes raw, Bytes original_signature, STACK_OF(X509)* add
     return result;
 }
 
-TimestampResult legacy(Bytes raw, Bytes original_signature, STACK_OF(X509)* bag, const Options& options,
+TimestampResult legacy(Bytes raw, Bytes original_signature, STACK_OF(X509)* bag, const AnalysisContext& options,
                        STACK_OF(X509_CRL)* crls) {
     TimestampResult result;
     if (!raw.data || !raw.size || raw.size > max_payload || raw.size > LONG_MAX) return result;
@@ -537,7 +537,7 @@ TimestampResult legacy(Bytes raw, Bytes original_signature, STACK_OF(X509)* bag,
 }
 
 std::optional<std::time_t> verify_timestamps(PKCS7_SIGNER_INFO* signer, STACK_OF(X509)* bag,
-                                           const Options& options, Verification& verification,
+                                           const AnalysisContext& options, Verification& verification,
                                            STACK_OF(X509_CRL)* crls) {
     verification.timestamp = "absent";
     const int count = signer->unauth_attr ? sk_X509_ATTRIBUTE_num(signer->unauth_attr) : 0;
@@ -610,14 +610,14 @@ std::vector<std::uint8_t> unhex(const std::string& value) {
 }
 
 std::string content_verification(PKCS7* p7, const Signature& signature, Bytes encoded,
-                                  const std::vector<std::uint8_t>& pe, bool catalog, Verification& output) {
+                                  const std::vector<std::uint8_t>& pe, const AnalysisContext& options, bool catalog, Verification& output) {
     if (catalog) {
         if (signature.content_type != ctl_oid) { detail(output, "Catalog content type is not Microsoft CTL"); return "invalid"; }
         static constexpr const char* algorithms[] = {"2.16.840.1.101.3.4.2.1", "1.3.14.3.2.26",
             "2.16.840.1.101.3.4.2.2", "2.16.840.1.101.3.4.2.3"};
         for (const char* algorithm : algorithms) {
             try {
-                const auto digest = authenticode_digest(pe, algorithm);
+                const auto& digest = options.digest(pe, algorithm);
                 if (catalog_content_contains(encoded.data, encoded.size, digest)) return "valid";
             } catch (const ParseError& error) { detail(output, error.what()); }
         }
@@ -628,7 +628,7 @@ std::string content_verification(PKCS7* p7, const Signature& signature, Bytes en
     const auto expected = unhex(signature.embedded_digest);
     if (expected.empty()) return "error";
     try {
-        const auto actual = authenticode_digest(pe, signature.digest_algorithm.oid);
+        const auto& actual = options.digest(pe, signature.digest_algorithm.oid);
         if (actual.size() == expected.size() && CRYPTO_memcmp(actual.data(), expected.data(), actual.size()) == 0)
             return "valid";
         detail(output, "The embedded image digest does not match the PE Authenticode digest");
@@ -637,13 +637,13 @@ std::string content_verification(PKCS7* p7, const Signature& signature, Bytes en
 }
 
 void verify_decoded(PKCS7* p7, std::size_t index, const std::vector<std::uint8_t>& pe,
-                    const Options& options, Analysis& analysis, bool catalog, unsigned depth) {
+                    const AnalysisContext& options, Analysis& analysis, bool catalog, unsigned depth) {
     if (index >= analysis.signatures.size() || depth > 8) return;
     Signature& signature = analysis.signatures[index];
     Bytes encoded, content;
     const bool has_content = signed_content(p7, encoded, content);
     Verification image;
-    image.content_digest = has_content ? content_verification(p7, signature, encoded, pe, catalog, image) : "error";
+    image.content_digest = has_content ? content_verification(p7, signature, encoded, pe, options, catalog, image) : "error";
     STACK_OF(PKCS7_SIGNER_INFO)* signers = PKCS7_get_signer_info(p7);
     const int count = signers ? std::min(sk_PKCS7_SIGNER_INFO_num(signers), 128) : 0;
     std::size_t metadata_signer = 0;
@@ -699,7 +699,7 @@ void verify_decoded(PKCS7* p7, std::size_t index, const std::vector<std::uint8_t
 } // namespace
 
 void verify_pkcs7(const std::uint8_t* data, std::size_t size, std::size_t certificate_record,
-                  const std::vector<std::uint8_t>& pe, const Options& options, Analysis& result, bool catalog) {
+                  const std::vector<std::uint8_t>& pe, const AnalysisContext& options, Analysis& result, bool catalog) {
     ERR_clear_error();
     auto p7 = decode({data, size});
     if (!p7) { ERR_clear_error(); return; }

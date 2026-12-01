@@ -1,6 +1,6 @@
 # PESignAnalyzerOpenSSL
 
-基于 OpenSSL 的跨平台 Windows PE Authenticode 解析和验证库，版本 **0.2.2**。
+基于 OpenSSL 的跨平台 Windows PE Authenticode 解析和验证库，版本 **0.3.0**。
 使用 C++17、OpenSSL libcrypto 和 libcurl，目标平台为 Windows、Linux、macOS。
 输入为 Windows PE 文件（exe、dll、sys 等），不需要在 Windows 上运行。
 
@@ -81,11 +81,11 @@ Windows 链接 Crypt32，macOS 链接 Security/CoreFoundation 读取系统信任
 
 `.github/workflows/release.yml` 独立执行发布构建。推送新的 `v*` 版本 tag 会自动发布；
 已有 tag 可在 Actions → Release analyzers → Run workflow 中选择 `master`，
-在 `tag` 输入框填写已有 tag（例如 `v1.3.0`）。GitHub 的手动输入框不提供动态 tag 下拉列表。
+在 `tag` 输入框填写已有 tag（例如 `v1.4.0`）。GitHub 的手动输入框不提供动态 tag 下拉列表。
 也可使用命令：
 
 ```sh
-gh workflow run release.yml --ref master -f tag=v1.3.0
+gh workflow run release.yml --ref master -f tag=v1.4.0
 ```
 
 发布工具使用所选工作流版本，产品源码严格使用 tag 对应的提交，因此不必移动旧 tag。
@@ -103,7 +103,7 @@ OpenSSL 四个平台和原生 Windows 两个架构全部构建、测试及解压
 同一 Release 中的 `PESignAnalyzer-<tag>-windows-x64.zip` 和
 `PESignAnalyzer-<tag>-windows-x86.zip` 是原生 Windows CryptoAPI 版本，无需 OpenSSL 或 curl。
 附件提供独立的 `.sha256` 校验文件，包内 `BUILD-INFO.json` 记录 tag、源码提交、平台及
-OpenSSL 子项目版本。仓库 tag 与 OpenSSL 子项目版本独立，例如 `v1.3.0` 中子项目仍为 `0.2.2`。
+OpenSSL 子项目版本。仓库 tag 与 OpenSSL 子项目版本独立，例如 `v1.4.0` 中子项目仍为 `0.3.0`。
 安装包也会保存在该次 Actions 的 artifacts 中，保留 14 天。
 重跑同一 tag 会替换同名 Release 附件；发布前会再次检查远端 tag 未移动。
 
@@ -127,6 +127,10 @@ OpenSSL 子项目版本。仓库 tag 与 OpenSSL 子项目版本独立，例如 
 .build/openssl-linux/PESignAnalyzerOpenSSL --revocation cache \
   --revocation-cache cache sample.exe
 ```
+
+使用 `--batch --json a.exe b.exe` 在同一进程复用 Catalog 索引，每个文件输出一行 JSON，
+并返回遇到的第一个非零退出码。显式 Catalog 在元数据模式下也检查文件成员关系。
+输入读取或 PE 解析失败时，JSON 的 parseStatus 为 error，并列出文件和原因。
 
 完整参数查看 --help。还支持 --ca-dir（PEM/DER 根目录）、--crl-file、--crl-dir、
 --network-timeout 1..300（每链累计网络预算，默认 10 秒）、--version、--。
@@ -182,7 +186,7 @@ Linux/macOS CA 集合可能缺少 Microsoft 根；通过 --ca-file 提供明确�
 
 ## 输出及库 API
 
-JSON schemaVersion 为 2，parseStatus 为 ok 或 partial。
+JSON schemaVersion 为 2，parseStatus 为 ok、partial 或 error。
 顶层 verification 是汇总字符串；verificationResult 包含 contentDigest、
 cmsSignature、certificateChain、timestamp、revocation、overall、errorCode、
 verificationTime、实际 chain 及 details。

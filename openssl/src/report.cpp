@@ -159,12 +159,11 @@ std::string to_json(const Analysis& a) {
     return "{\"schemaVersion\":2,\"toolVersion\":" + quote(version)
         + ",\"file\":" + quote(a.file) + ",\"peFormat\":" + quote(a.pe_format)
         + ",\"machine\":" + std::to_string(a.machine)
-        + ",\"signatureType\":" + quote(a.signatures.empty() ? "none" :
-            a.signature_type == "cataloged" ? "cataloged" : "embedded")
+        + ",\"signatureType\":" + quote(a.signature_type)
         + ",\"catalogFile\":" + quote(a.catalog_file)
         + ",\"verification\":" + quote(a.verification.overall)
         + ",\"verificationResult\":" + verification(a.verification)
-        + ",\"parseStatus\":" + quote(a.errors.empty() ? "ok" : "partial")
+        + ",\"parseStatus\":" + quote(a.errors.empty() ? "ok" : a.signature_type == "unknown" ? "error" : "partial")
         + ",\"certificateTableOffset\":" + std::to_string(a.certificate_table_offset)
         + ",\"certificateTableSize\":" + std::to_string(a.certificate_table_size)
         + ",\"certificateRecords\":" + array(a.certificate_records, record)
@@ -177,11 +176,10 @@ std::string to_text(const Analysis& a) {
     std::ostringstream out;
     out << "file: " << a.file << "\npeFormat: " << a.pe_format
         << "\nmachine: 0x" << std::hex << a.machine << std::dec
-        << "\nsignatureType: " << (a.signatures.empty() ? "none" :
-            a.signature_type == "cataloged" ? "cataloged" : "embedded")
+        << "\nsignatureType: " << (a.signature_type)
         << "\ncatalogFile: " << a.catalog_file
         << "\nverification: " << a.verification.overall << "\nparseStatus: "
-        << (a.errors.empty() ? "ok" : "partial") << '\n';
+        << (a.errors.empty() ? "ok" : a.signature_type == "unknown" ? "error" : "partial") << '\n';
     for (std::size_t i = 0; i < a.signatures.size(); ++i) {
         const auto& s = a.signatures[i];
         out << "\n[Signature " << i << "] record=" << s.certificate_record

@@ -11,33 +11,22 @@ VOID StripString(
     StrArg.erase(remove_if(StrArg.begin(), StrArg.end(), IsCharacterToStrip), StrArg.end());
 }
 
-BOOL GetStringFromCertContext(
-    PCCERT_CONTEXT pCertContext,
-    DWORD Type,
-    DWORD Flag,
-    std::string & String
-) {
-    DWORD dwData      = 0x00;
-    LPSTR pszTempName = NULL;
-    dwData = CertGetNameStringA(pCertContext, Type, Flag, NULL, NULL, 0);
-    if (!dwData)
-    {
-        return FALSE;
-    }
-    pszTempName = (LPSTR)LocalAlloc(LPTR, dwData * sizeof(CHAR));
-    if (!pszTempName)
-    {
-        return FALSE;
-    }
-    dwData = CertGetNameStringA(pCertContext, Type, Flag, NULL, pszTempName, dwData);
-    if (!dwData)
-    {
-        LocalFree(pszTempName);
-        return FALSE;
-    }
-    String = std::string(pszTempName);
-    StripString(String);
-    LocalFree(pszTempName);
+std::string Utf8(LPCWSTR text) {
+    if (!text || !*text) return "";
+    const int length = WideCharToMultiByte(CP_UTF8, 0, text, -1, NULL, 0, NULL, NULL);
+    if (!length) return "";
+    std::vector<char> buffer(length);
+    if (!WideCharToMultiByte(CP_UTF8, 0, text, -1, buffer.data(), length, NULL, NULL)) return "";
+    return std::string(buffer.data(), length - 1);
+}
+
+BOOL GetStringFromCertContext(PCCERT_CONTEXT certificate, DWORD type, DWORD flags, std::string& name) {
+    const DWORD length = CertGetNameStringW(certificate, type, flags, NULL, NULL, 0);
+    if (!length) return FALSE;
+    std::vector<WCHAR> buffer(length);
+    if (!CertGetNameStringW(certificate, type, flags, NULL, buffer.data(), length)) return FALSE;
+    name = Utf8(buffer.data());
+    StripString(name);
     return TRUE;
 }
 
@@ -310,8 +299,10 @@ BOOL CalculateCertCRLpoint(
     for (ULONG idx = 0; idx < pCRLDistPoint->cDistPoint; idx++)
     {
         dpn = &pCRLDistPoint->rgDistPoint[idx].DistPointName;
+        if (dpn->dwDistPointNameChoice != CRL_DIST_POINT_FULL_NAME) continue;
         for (ULONG ulAltEntry = 0; ulAltEntry < dpn->FullName.cAltEntry; ulAltEntry++)
         {
+            if (dpn->FullName.rgAltEntry[ulAltEntry].dwAltNameChoice != CERT_ALT_NAME_URL) continue;
             if (!csProperty.empty() && dpn->FullName.rgAltEntry[ulAltEntry].pwszURL)
             {
                 csProperty += L";";
@@ -375,16 +366,7 @@ BOOL CalculateSignSerial(
     return TRUE;
 }
 
-// Getting Signer Signature Information.
-// If return TRUE, it will continue for caller;
-// else, jump out the while loop.
-BOOL GetSignerSignatureInfo(
-    CONST HCERTSTORE hSystemStore,
-    CONST HCERTSTORE hCertStore,
-    CONST PCCERT_CONTEXT pOrigContext,
-    PCCERT_CONTEXT & pCurrContext,
-    SIGN_NODE_INFO & SignNode
-) {
+static void AppendCertificate(PCCERT_CONTEXT pCurrContext, SIGN_NODE_INFO& SignNode) {
     PCERT_INFO      pCertInfo = pCurrContext->pCertInfo;
     LPCSTR          szObjId   = NULL;
     CERT_NODE_INFO  CertNode;
@@ -442,97 +424,56 @@ BOOL GetSignerSignatureInfo(
 
     SignNode.CertChain.push_back(CertNode);
 
-    // Get next certificate link node.
-    pCurrContext = CertFindCertificateInStore(hCertStore,
-        MY_ENCODING,
-        0,
-        CERT_FIND_SUBJECT_NAME,
-        (PVOID)&pCertInfo->Issuer,
-        NULL
-    );
-    // The system root store is optional. Embedded signature parsing must
-    // continue to work when the current-user store is unavailable.
-    if (!pCurrContext && hSystemStore)
-    {
-        pCurrContext = CertFindCertificateInStore(hSystemStore,
-            MY_ENCODING,
-            0,
-            CERT_FIND_SUBJECT_NAME,
-            (PVOID)&pCertInfo->Issuer,
-            NULL
-        );
-    }
-    if (!pCurrContext)
-    {
-        return FALSE;
-    }
-    // Sometimes issuer is equal to subject. Jump out if so.
-    return CertComparePublicKeyInfo(MY_ENCODING,
-        &pCurrContext->pCertInfo->SubjectPublicKeyInfo,
-        &pOrigContext->pCertInfo->SubjectPublicKeyInfo
-    ) == FALSE;
 }
 
-// Getting Signer Certificate Information.
-BOOL GetSignerCertificateInfo(
-    LPCWSTR FileName,
-    std::list<SIGN_NODE_INFO> & SignChain
-) {
-    BOOL            bSucceed        = FALSE;
-    BOOL            bReturn         = FALSE;
-    HCERTSTORE      hSystemStore    = NULL;
-    SIGNDATA_HANDLE AuthSignData    = { 0 };
+// Use the Windows path builder for issuer selection. Metadata may describe a
+// partial or expired chain. Only append links with a confirmed issuer signature.
+static void AppendSignerChain(PCCERT_CONTEXT leaf, HCERTSTORE additional, SIGN_NODE_INFO& node) {
+    CERT_CHAIN_PARA parameters = {};
+    parameters.cbSize = sizeof(parameters);
+    PCCERT_CHAIN_CONTEXT chain = NULL;
+    AppendCertificate(leaf, node);
+    if (!CertGetCertificateChain(NULL, leaf, NULL, additional, &parameters,
+        CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL | CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE, NULL, &chain)) return;
+    if (chain->cChain) {
+        PCERT_SIMPLE_CHAIN path = chain->rgpChain[0];
+        std::set<std::vector<BYTE> > visited;
+        visited.insert(std::vector<BYTE>(leaf->pbCertEncoded, leaf->pbCertEncoded + leaf->cbCertEncoded));
+        for (DWORD i = 1; i < path->cElement && i < 64; ++i) {
+            PCCERT_CONTEXT issuer = path->rgpElement[i]->pCertContext;
+            if (!CertCompareCertificateName(MY_ENCODING, &leaf->pCertInfo->Issuer, &issuer->pCertInfo->Subject) ||
+                !CryptVerifyCertificateSignatureEx(0, MY_ENCODING, CRYPT_VERIFY_CERT_SIGN_SUBJECT_CERT,
+                    (void*)leaf, CRYPT_VERIFY_CERT_SIGN_ISSUER_CERT, (void*)issuer, 0, NULL) ||
+                !visited.insert(std::vector<BYTE>(issuer->pbCertEncoded,
+                    issuer->pbCertEncoded + issuer->cbCertEncoded)).second) break;
+            AppendCertificate(issuer, node);
+            leaf = issuer;
+        }
+    }
+    CertFreeCertificateChain(chain);
+}
+
+BOOL GetSignerCertificateInfo(LPCWSTR file, std::list<SIGN_NODE_INFO>& chain) {
+    HCERTSTORE store = NULL;
+    HCRYPTMSG message = NULL;
+    if (!OpenCatalogMessage(file, &store, &message)) return FALSE;
+    BOOL ok = GetMessageSignerInfo(message, store, chain);
+    CertCloseStore(store, 0);
+    CryptMsgClose(message);
+    return ok;
+}
+
+BOOL GetMessageSignerInfo(HCRYPTMSG message, HCERTSTORE store, std::list<SIGN_NODE_INFO>& SignChain) {
     std::list<SIGNDATA_HANDLE> SignDataChain;
-
-    SignChain.clear();
-    // Open system certstore handle, in order to find root certificate.
-    hSystemStore = CertOpenStore(CERT_STORE_PROV_SYSTEM, MY_ENCODING,
-        NULL,
-        CERT_SYSTEM_STORE_CURRENT_USER,
-        L"Root"
-    );
-    // Query file auth signature and cert store Object.
-    HCRYPTMSG hAuthCryptMsg = NULL;
-    DWORD dwEncoding = 0x00;
-    bReturn = CryptQueryObject(CERT_QUERY_OBJECT_FILE, FileName,
-        CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
-        CERT_QUERY_FORMAT_FLAG_BINARY,
-        0,
-        &dwEncoding,
-        NULL,
-        NULL,
-        &AuthSignData.hCertStoreHandle,
-        &hAuthCryptMsg,
-        NULL
-    );
-    if (!bReturn)
-    {
-        if (hSystemStore) CertCloseStore(hSystemStore, 0);
-        return FALSE;
-    }
-    // Get signer information pointer.
-    bReturn = MyCryptMsgGetParam(hAuthCryptMsg, CMSG_SIGNER_INFO_PARAM,
-        0,
-        (PVOID *)&AuthSignData.pSignerInfo,
-        &AuthSignData.dwObjSize
-    );
-    CryptMsgClose(hAuthCryptMsg);
-    hAuthCryptMsg = NULL;
-    if (!bReturn)
-    {
-        CertCloseStore(AuthSignData.hCertStoreHandle, 0);
-        if (hSystemStore) CertCloseStore(hSystemStore, 0);
-        return FALSE;
-    }
-
-    // Get and append nested signature information.
-    SignDataChain.push_back(AuthSignData);
-    bReturn = GetNestedSignerInfo(&AuthSignData, SignDataChain);
+    BOOL bReturn = AppendMessageSigners(message, store, SignDataChain);
+    bool complete = bReturn != FALSE;
+    // Appended nested messages are visited in turn, within the global signer limit.
+    for (auto signer = SignDataChain.begin(); complete && signer != SignDataChain.end(); ++signer)
+        complete = GetNestedSignerInfo(&*signer, SignDataChain) != FALSE;
 
     list<SIGNDATA_HANDLE>::iterator iter = SignDataChain.begin();
     for (; iter != SignDataChain.end(); iter++)
     {
-        PCCERT_CONTEXT      pOrigContext   = NULL;
         PCCERT_CONTEXT      pCurrContext   = NULL;
         LPCSTR              szObjId        = NULL;
         PCMSG_SIGNER_INFO   pCounterSigner = NULL;
@@ -555,7 +496,7 @@ BOOL GetSignerCertificateInfo(
         szObjId = iter->pSignerInfo->HashAlgorithm.pszObjId;
         CalculateDigestAlgorithm(szObjId, SignNode.DigestAlgorithm);
         // Get signature version.
-        CalculateSignVersion(iter->pSignerInfo->dwVersion, SignNode.Version);
+        SignNode.Version = "V" + std::to_string(iter->pSignerInfo->dwVersion);
         // Match both issuer and serial number so another certificate issued
         // by the same CA cannot be mistaken for the signer certificate.
         SignerCertInfo.Issuer = iter->pSignerInfo->Issuer;
@@ -567,28 +508,14 @@ BOOL GetSignerCertificateInfo(
             &SignerCertInfo,
             NULL
         );
-        bReturn = (pCurrContext != NULL);
-        while (bReturn)
-        {
-            pOrigContext = pCurrContext;
-            // Get every signer signature information.
-            bReturn = GetSignerSignatureInfo(hSystemStore, iter->hCertStoreHandle,
-                pOrigContext,
-                pCurrContext,
-                SignNode
-            );
-            CertFreeCertificateContext(pOrigContext);
+        if (pCurrContext) {
+            AppendSignerChain(pCurrContext, iter->hCertStoreHandle, SignNode);
+            CertFreeCertificateContext(pCurrContext);
         }
-        if (pCurrContext) CertFreeCertificateContext(pCurrContext);
         if (pCounterSigner) LocalFree(pCounterSigner);
         if (iter->pSignerInfo) LocalFree(iter->pSignerInfo);
         if (iter->hCertStoreHandle) CertCloseStore(iter->hCertStoreHandle, 0);
-        if (!SignNode.CertChain.empty())
-        {
-            bSucceed = TRUE;
-            SignChain.push_back(SignNode);
-        }
+        SignChain.push_back(SignNode);
     }
-    if (hSystemStore) CertCloseStore(hSystemStore, 0);
-    return bSucceed;
+    return complete && !SignDataChain.empty();
 }

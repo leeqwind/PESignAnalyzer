@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.15)
 cmake_policy(SET CMP0091 NEW)
 
-project(PESignAnalyzer VERSION 1.3.0 LANGUAGES CXX)
+project(PESignAnalyzer VERSION 1.4.0 LANGUAGES CXX)
 
 if(NOT WIN32)
     message(FATAL_ERROR "PESignAnalyzer requires the Windows SDK.")
@@ -45,6 +45,15 @@ if(BUILD_TESTING)
     if(NOT PESIGN_POWERSHELL)
         message(FATAL_ERROR "PowerShell is required to run the smoke tests.")
     endif()
+    add_executable(native_regression tests/native_regression.cpp)
+    target_link_libraries(native_regression PRIVATE PESignAnalyzerCore)
+    target_include_directories(native_regression PRIVATE src)
+    if(MSVC)
+        set_property(TARGET native_regression PROPERTY MSVC_RUNTIME_LIBRARY
+            "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    endif()
+    add_test(NAME native_regression COMMAND native_regression
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/signed-overlay.pe")
     add_test(
         NAME smoke
         COMMAND ${PESIGN_POWERSHELL} -NoProfile -ExecutionPolicy Bypass

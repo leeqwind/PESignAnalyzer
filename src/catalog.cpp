@@ -1,86 +1,73 @@
 #include "internal.h"
-BOOL ReadFileData(LPCWSTR FileName, std::vector<BYTE> & Data)
-{
-    Data.clear();
-    HANDLE fileHandle = CreateFileW(FileName, GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (fileHandle == INVALID_HANDLE_VALUE) return FALSE;
-    LARGE_INTEGER fileSize = { 0 };
-    BOOL result = GetFileSizeEx(fileHandle, &fileSize) &&
-        fileSize.QuadPart > 0 && fileSize.QuadPart <= MAXDWORD;
-    if (result)
-    {
-        Data.resize((size_t)fileSize.QuadPart);
-        DWORD bytesRead = 0;
-        result = ReadFile(fileHandle, &Data[0], (DWORD)Data.size(),
-            &bytesRead, NULL) && bytesRead == Data.size();
+#include "../openssl/src/shared/catalog_index.h"
+
+static pesign_catalog::Index catalogIndex;
+BOOL OpenCatalogMessage(LPCWSTR name, HCERTSTORE* store, HCRYPTMSG* message) {
+    HANDLE file = CreateFileW(name, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (file == INVALID_HANDLE_VALUE) return FALSE;
+    LARGE_INTEGER size;
+    BOOL ok = GetFileSizeEx(file, &size);
+    if (ok && (size.QuadPart <= 0 || size.QuadPart > 64 * 1024 * 1024)) {
+        SetLastError(size.QuadPart ? ERROR_FILE_TOO_LARGE : CRYPT_E_BAD_ENCODE);
+        ok = FALSE;
     }
-    CloseHandle(fileHandle);
-    if (!result) Data.clear();
-    return result;
+    if (ok) ok = CryptQueryObject(CERT_QUERY_OBJECT_FILE, name, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED,
+        CERT_QUERY_FORMAT_FLAG_BINARY, 0, NULL, NULL, NULL, store, message, NULL);
+    DWORD saved = GetLastError();
+    CloseHandle(file);
+    SetLastError(saved);
+    return ok;
 }
 
-BOOL CatalogContainsAnyDigest(
-    LPCWSTR CatalogName,
-    CONST std::vector<std::vector<BYTE> > & Digests
-) {
-    std::vector<BYTE> catalogData;
-    if (!ReadFileData(CatalogName, catalogData)) return FALSE;
-    BOOL possibleMatch = FALSE;
-    for (size_t offset = 0; offset < catalogData.size() && !possibleMatch;
-        offset++)
-    {
-        if (catalogData[offset] != 0x04) continue;
-        DWORD elementOffset = (DWORD)offset;
-        BYTE tag = 0;
-        CONST BYTE *value = NULL;
-        DWORD valueSize = 0;
-        if (!ReadDERElement(&catalogData[0], (DWORD)catalogData.size(),
-            elementOffset, tag, value, valueSize) ||
-            elementOffset >= catalogData.size() ||
-            catalogData[elementOffset] != 0x31)
-            continue;
-        for (size_t digestIndex = 0; digestIndex < Digests.size();
-            digestIndex++)
-        {
-            if (valueSize == Digests[digestIndex].size() &&
-                memcmp(value, &Digests[digestIndex][0], valueSize) == 0)
-            {
-                possibleMatch = TRUE;
-                break;
-            }
+static BOOL VisitCatalogMessage(HCRYPTMSG message, const pesign_catalog::VisitMember& visit) {
+    char type[128] = {};
+    DWORD typeSize = sizeof(type);
+    if (!CryptMsgGetParam(message, CMSG_INNER_CONTENT_TYPE_PARAM, 0, type, &typeSize) ||
+        strcmp(type, szOID_CTL) != 0) return FALSE;
+    BYTE* content = NULL;
+    DWORD size = 0;
+    if (!MyCryptMsgGetParam(message, CMSG_CONTENT_PARAM, 0, (PVOID*)&content, &size)) return FALSE;
+    PCTL_INFO ctl = NULL;
+    DWORD decoded = 0;
+    BOOL ok = CryptDecodeObjectEx(X509_ASN_ENCODING, PKCS_CTL, content, size,
+        CRYPT_DECODE_ALLOC_FLAG, NULL, &ctl, &decoded);
+    ok = ok && ctl && ctl->SubjectAlgorithm.pszObjId;
+    if (ok) {
+        const char* oid = ctl->SubjectAlgorithm.pszObjId;
+        const bool mixed = !strcmp(oid, "1.3.6.1.4.1.311.12.1.2") || !strcmp(oid, "1.3.6.1.4.1.311.12.1.3");
+        const size_t expected = !strcmp(oid, szOID_OIWSEC_sha1) ? 20 :
+            !strcmp(oid, szOID_NIST_sha256) ? 32 : !strcmp(oid, szOID_NIST_sha384) ? 48 :
+            !strcmp(oid, szOID_NIST_sha512) ? 64 : 0;
+        for (DWORD i = 0; i < ctl->cCTLEntry; ++i) {
+            const CRYPT_DATA_BLOB& id = ctl->rgCTLEntry[i].SubjectIdentifier;
+            if (id.cbData != 20 && id.cbData != 32 && id.cbData != 48 && id.cbData != 64) continue;
+            if (mixed || expected == id.cbData) visit(id.pbData, id.cbData);
         }
     }
-    if (!possibleMatch) return FALSE;
+    LocalFree(ctl);
+    LocalFree(content);
+    return ok;
+}
 
-    HCERTSTORE certStore = NULL;
-    HCRYPTMSG message = NULL;
-    PBYTE content = NULL;
-    DWORD contentSize = 0;
-    DWORD encoding = 0;
-    BOOL query = CryptQueryObject(CERT_QUERY_OBJECT_FILE, CatalogName,
-        CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED |
-            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
-        CERT_QUERY_FORMAT_FLAG_BINARY, 0, &encoding, NULL, NULL,
-        &certStore, &message, NULL);
-    BOOL found = query && MyCryptMsgGetParam(message, CMSG_CONTENT_PARAM, 0,
-        (PVOID *)&content, &contentSize);
-    if (found)
-    {
-        found = FALSE;
-        for (size_t index = 0; index < Digests.size(); index++)
-        {
-            if (FindCatalogMemberInDER(content, contentSize, Digests[index]))
-            {
-                found = TRUE;
-                break;
-            }
+BOOL CatalogMessageContains(HCRYPTMSG message, const CatalogDigests& digests) {
+    bool found = false;
+    BOOL ok = VisitCatalogMessage(message, [&](const BYTE* bytes, size_t size) {
+        if (found) return;
+        for (const auto& digest : digests) {
+            if (digest.size() == size && std::equal(digest.begin(), digest.end(), bytes)) { found = true; break; }
         }
-    }
-    if (content) LocalFree(content);
-    if (message) CryptMsgClose(message);
-    if (certStore) CertCloseStore(certStore, 0);
+    });
+    if (!ok || !found) SetLastError(ok ? CRYPT_E_NO_MATCH : CRYPT_E_BAD_ENCODE);
+    return ok && found;
+}
+
+BOOL CatalogContainsAnyDigest(LPCWSTR name, const CatalogDigests& digests) {
+    HCRYPTMSG message = NULL;
+    if (!OpenCatalogMessage(name, NULL, &message)) return FALSE;
+    BOOL found = CatalogMessageContains(message, digests);
+    const DWORD error = GetLastError();
+    CryptMsgClose(message);
+    SetLastError(error);
     return found;
 }
 
@@ -100,7 +87,13 @@ BOOL FindCatalogInDirectory(
             {
                 std::wstring candidate = Directory + L"\\" +
                     findData.cFileName;
-                if (CatalogContainsAnyDigest(candidate.c_str(), Digests))
+                if (catalogIndex.candidate(candidate, Digests, [&](const pesign_catalog::VisitMember& visit) {
+                        HCRYPTMSG message = NULL;
+                        if (!OpenCatalogMessage(candidate.c_str(), NULL, &message)) return false;
+                        BOOL ok = VisitCatalogMessage(message, visit);
+                        CryptMsgClose(message);
+                        return ok != FALSE;
+                    }) && CatalogContainsAnyDigest(candidate.c_str(), Digests))
                 {
                     CatalogName = candidate;
                     FindClose(findHandle);
@@ -113,32 +106,15 @@ BOOL FindCatalogInDirectory(
     return FALSE;
 }
 
-BOOL FindCatalogForFile(
-    LPCWSTR FileName,
-    std::wstring & CatalogName
-) {
+BOOL FindCatalogForFile(const CatalogDigests& digests, std::wstring& CatalogName) {
     CatalogName.clear();
-    std::vector<std::vector<BYTE> > digests;
-    for (size_t index = 0;
-        index < sizeof(CATALOG_HASH_ALGORITHMS) /
-            sizeof(CATALOG_HASH_ALGORITHMS[0]); index++)
-    {
-        std::vector<BYTE> digest;
-        if (CalculateAuthenticodeHash(FileName,
-            CATALOG_HASH_ALGORITHMS[index], digest))
-            digests.push_back(digest);
-    }
-    if (digests.empty()) return FALSE;
-
     WCHAR windowsDirectory[MAX_PATH] = { 0 };
     UINT windowsLength = GetWindowsDirectoryW(windowsDirectory, MAX_PATH);
     if (!windowsLength || windowsLength >= MAX_PATH) return FALSE;
     std::wstring catalogRoot = windowsDirectory;
-    catalogRoot += L"\\System32\\CatRoot";
-
-    PVOID oldRedirection = NULL;
-    BOOL redirectionDisabled = Wow64DisableWow64FsRedirection(
-        &oldRedirection);
+    BOOL wow64 = FALSE;
+    IsWow64Process(GetCurrentProcess(), &wow64);
+    catalogRoot += wow64 ? L"\\Sysnative\\CatRoot" : L"\\System32\\CatRoot";
     BOOL found = FindCatalogInDirectory(catalogRoot, digests, CatalogName);
     if (!found)
     {
@@ -166,7 +142,5 @@ BOOL FindCatalogForFile(
             FindClose(findHandle);
         }
     }
-    if (redirectionDisabled)
-        Wow64RevertWow64FsRedirection(oldRedirection);
     return found;
 }

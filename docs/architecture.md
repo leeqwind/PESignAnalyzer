@@ -28,6 +28,7 @@ metadata resolution does not download issuers or perform revocation checks.
 | `src/asn1.cpp` | Bounded DER parsing and digest OID decoding |
 | `src/authenticode.cpp` | PE hashing and cryptographic verification |
 | `src/catalog.cpp` | Catalog loading, matching, and system catalog discovery |
+| `openssl/src/shared/` | PE hashing ranges and the bounded in-process catalog candidate index used by both backends |
 | `src/internal.h` | Private declarations shared only by implementation units |
 | `msvc/` | Legacy Visual Studio 2013/2015 project entry points |
 | `.github/workflows/release.yml` | Build, test, package and publish both analyzers from version tags |
