@@ -10,6 +10,7 @@ namespace pesign::detail {
 
 struct TrustSources;
 constexpr std::size_t max_table_bytes = 8u * 1024u * 1024u;
+constexpr std::size_t max_catalog_bytes = 64u * 1024u * 1024u;
 constexpr std::size_t max_signatures = 16;
 constexpr unsigned max_depth = 4;
 constexpr int max_signers = 8;

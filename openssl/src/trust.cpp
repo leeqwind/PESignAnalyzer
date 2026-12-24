@@ -1,4 +1,5 @@
 #include "verification_internal.h"
+#include "der.h"
 
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstring>
 #include <sstream>
 #include <string_view>
 #include <cstdlib>
@@ -551,6 +553,97 @@ void load_intermediate_candidates(STACK_OF(X509)* candidates,
 #endif
     for (const auto& certificate : intermediates)
         append_candidate(candidates, seen, certificate.get());
+}
+
+// This fingerprint identifies a historical certificate format, never a
+// source of trust. OpenSSL must already have selected this exact certificate
+// from the trust store as the terminal anchor, outside the untrusted path.
+bool legacy_microsoft_anchor(X509_STORE_CTX* context, X509* cert, int depth) {
+    const auto* chain = X509_STORE_CTX_get0_chain(context);
+    if (!chain || depth <= 0 || depth != sk_X509_num(chain) - 1 ||
+        depth < X509_STORE_CTX_get_num_untrusted(context) || sk_X509_value(chain, depth) != cert ||
+        X509_get_ext_by_NID(cert, NID_basic_constraints, -1) >= 0) return false;
+    // Microsoft Root Authority (1997), self-issued v3 with no Basic Constraints.
+    static constexpr unsigned char fingerprint[] = {
+        0xf3,0x84,0x06,0xe5,0x40,0xd7,0xa9,0xd9,0x0c,0xb4,0xa9,0x47,0x92,0x99,0x64,0x0f,
+        0xfb,0x6d,0xf9,0xe2,0x24,0xec,0xc7,0xa0,0x1c,0x0d,0x95,0x58,0xd8,0xda,0xd7,0x7d
+    };
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned size = 0;
+    return X509_digest(cert, EVP_sha256(), digest, &size) == 1 && size == sizeof(fingerprint) &&
+           std::memcmp(digest, fingerprint, size) == 0;
+}
+
+// MS-WCCE Application Policies is a SEQUENCE OF PolicyInformation without
+// qualifiers. Only handle a critical, exact mirror of a critical code-signing
+// EKU on a non-CA leaf. Each OID must occur once, in either order.
+bool mirrored_code_policies(X509* cert) {
+    Handle<ASN1_OBJECT, ASN1_OBJECT_free> id(OBJ_txt2obj("1.3.6.1.4.1.311.21.10", 1), ASN1_OBJECT_free);
+    if (!id || X509_check_ca(cert) != 0) return false;
+    const ASN1_OCTET_STRING* policies = nullptr;
+    for (int i = 0; i < X509_get_ext_count(cert); ++i) {
+        auto* ext = X509_get_ext(cert, i);
+        if (OBJ_cmp(X509_EXTENSION_get_object(ext), id.get()) == 0) {
+            if (policies || !X509_EXTENSION_get_critical(ext)) return false;
+            policies = X509_EXTENSION_get_data(ext);
+        } else if (X509_EXTENSION_get_critical(ext) && !X509_supported_extension(ext)) {
+            return false;
+        }
+    }
+    if (!policies || ASN1_STRING_length(policies) <= 0 || ASN1_STRING_length(policies) > 16384) return false;
+    const int index = X509_get_ext_by_NID(cert, NID_ext_key_usage, -1);
+    if (index < 0 || X509_get_ext_by_NID(cert, NID_ext_key_usage, index) >= 0) return false;
+    auto* ext = X509_get_ext(cert, index);
+    const auto* raw = X509_EXTENSION_get_data(ext);
+    const int length = ASN1_STRING_length(raw);
+    if (!X509_EXTENSION_get_critical(ext) || length <= 0 || length > 16384) return false;
+    const auto* cursor = ASN1_STRING_get0_data(raw);
+    Handle<EXTENDED_KEY_USAGE, EXTENDED_KEY_USAGE_free> eku(
+        d2i_EXTENDED_KEY_USAGE(nullptr, &cursor, length), EXTENDED_KEY_USAGE_free);
+    const int count = eku ? sk_ASN1_OBJECT_num(eku.get()) : 0;
+    if (count <= 0 || count > max_attributes || cursor != ASN1_STRING_get0_data(raw) + length ||
+        i2d_EXTENDED_KEY_USAGE(eku.get(), nullptr) != length) return false;
+    const asn1::Bytes data{ASN1_STRING_get0_data(policies), static_cast<std::size_t>(ASN1_STRING_length(policies))};
+    asn1::DerValue list;
+    std::size_t pos = 0;
+    if (!asn1::read_der(data, pos, list) || list.tag != 0x30 || pos != data.size) return false;
+    std::array<bool, max_attributes> seen{};
+    bool code = false;
+    pos = 0;
+    for (int i = 0; i < count; ++i) {
+        asn1::DerValue policy, oid;
+        std::size_t inner = 0;
+        if (!asn1::read_der(list.content, pos, policy) || policy.tag != 0x30 ||
+            !asn1::read_der(policy.content, inner, oid) || oid.tag != 6 || !oid.content.size ||
+            inner != policy.content.size) return false;
+        int j = 0;
+        for (; j < count; ++j) {
+            const auto* usage = sk_ASN1_OBJECT_value(eku.get(), j);
+            if (OBJ_length(usage) != oid.content.size ||
+                std::memcmp(OBJ_get0_data(usage), oid.content.data, oid.content.size) != 0) continue;
+            if (seen[j] || OBJ_obj2nid(usage) == NID_anyExtendedKeyUsage) return false;
+            seen[j] = true;
+            code |= OBJ_obj2nid(usage) == NID_code_sign;
+            break;
+        }
+        if (j == count) return false;
+    }
+    return code && pos == list.content.size;
+}
+
+template<bool Timestamp>
+int authenticode_chain_callback(int ok, X509_STORE_CTX* context) {
+    if (ok) return ok;
+    auto* cert = X509_STORE_CTX_get_current_cert(context);
+    const int depth = X509_STORE_CTX_get_error_depth(context);
+    const int error = X509_STORE_CTX_get_error(context);
+    if (!cert) return 0;
+    if (error == X509_V_ERR_INVALID_CA && legacy_microsoft_anchor(context, cert, depth)) return 1;
+    if constexpr (!Timestamp) {
+        if (depth == 0 && error == X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION &&
+            cert == X509_STORE_CTX_get0_cert(context) && mirrored_code_policies(cert)) return 1;
+    }
+    return 0;
 }
 
 bool usage_allowed(X509* certificate, bool timestamp, bool leaf, bool rfc3161) {
@@ -1259,6 +1352,8 @@ ChainResult verify_chain(X509* signer, STACK_OF(X509)* untrusted,
         // generic chain validation is followed by explicit full-chain EKU/KU checks.
         X509_STORE_CTX_set_purpose(context.get(), X509_PURPOSE_ANY);
         X509_STORE_CTX_set_trust(context.get(), timestamp ? X509_TRUST_TSA : X509_TRUST_OBJECT_SIGN);
+        X509_STORE_CTX_set_verify_cb(context.get(), timestamp ?
+            authenticode_chain_callback<true> : authenticode_chain_callback<false>);
         trusted = X509_verify_cert(context.get()) == 1;
         result.error_code = X509_STORE_CTX_get_error(context.get());
         if (trusted || !options.offline_roots.empty()) break;
@@ -1304,6 +1399,11 @@ ChainResult verify_chain(X509* signer, STACK_OF(X509)* untrusted,
         for (int index = 0; index < sk_X509_num(chain); ++index) {
             X509* certificate = sk_X509_value(chain, index);
             append_chain_metadata(result, certificate);
+            if (trusted && legacy_microsoft_anchor(context.get(), certificate, index))
+                detail(result.details, "Historical Microsoft Root Authority matched the trusted anchor by SHA-256");
+            if (trusted && !timestamp && index == 0 && (X509_get_extension_flags(certificate) & EXFLAG_CRITICAL) &&
+                mirrored_code_policies(certificate))
+                detail(result.details, "Critical Microsoft Application Policies match the critical code signing EKU");
             if (distrusted.count(certificate_key(certificate))) {
                 trusted = false;
                 result.error_code = X509_V_ERR_CERT_REJECTED;
@@ -1324,6 +1424,11 @@ ChainResult verify_chain(X509* signer, STACK_OF(X509)* untrusted,
         }
     }
     if (!trusted) {
+        if (!result.chain.empty() && (result.error_code == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY ||
+                                     result.error_code == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT))
+            detail(result.details, "Missing issuer for this signature chain: " + result.chain.back().issuer);
+        if (!result.chain.empty() && result.error_code == X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT)
+            detail(result.details, "Self-signed leaf is not a trusted anchor: " + result.chain.front().subject);
         detail(result.details, X509_verify_cert_error_string(result.error_code));
         ERR_clear_error();
         return result;

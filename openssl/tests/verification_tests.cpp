@@ -1,4 +1,5 @@
 #include "pesign/analyzer.h"
+#include "verification_internal.h"
 #include "verification_fixtures.h"
 #include "timing_fixtures.h"
 
@@ -12,6 +13,20 @@ namespace {
 
 using namespace verification_fixture;
 constexpr std::time_t verification_time = 1800000000; // January 2027, independent of the host clock.
+
+void free_cert_stack(STACK_OF(X509)* certs) {
+    sk_X509_free(certs);
+}
+
+void critical_extension(X509* cert, const char* id, const Bytes& value) {
+    auto object = own<ASN1_OBJECT, ASN1_OBJECT_free>(OBJ_txt2obj(id, 1), "extension OID");
+    auto data = own<ASN1_OCTET_STRING, ASN1_OCTET_STRING_free>(ASN1_OCTET_STRING_new(), "extension data");
+    ssl_check(ASN1_OCTET_STRING_set(data.get(), value.data(), static_cast<int>(value.size())) == 1,
+              "extension bytes");
+    auto ext = own<X509_EXTENSION, X509_EXTENSION_free>(
+        X509_EXTENSION_create_by_OBJ(nullptr, object.get(), 1, data.get()), "critical extension");
+    ssl_check(X509_add_ext(cert, ext.get(), -1) == 1, "append critical extension");
+}
 
 Bytes signed_cab(const Fixtures& f, std::optional<TimingCase> timing = std::nullopt) {
     Bytes cab(80, 0);
@@ -299,6 +314,46 @@ int run(int argc, Char** argv) {
                 require(issue.code == "signature_value_failure" && issue.signature_index == 1 &&
                         issue.signer_index == 0, "missing nested signer index");
             }},
+            {"additional signatures need their own complete trusted chain", [&] {
+                auto opts = options(fixtures);
+                opts.strict_timestamps = true;
+                auto self = certificate(fixtures.signer_key.get(), 77, "Test only", nullptr, nullptr, "codeSigning");
+                for (auto* cert : {self.get(), fixtures.code.get()}) {
+                    auto outer = fixtures.signature();
+                    auto child = fixtures.signature(cert, false, false);
+                    unsigned_attribute(sk_PKCS7_SIGNER_INFO_value(outer->d.sign->signer_info, 0),
+                        "1.3.6.1.4.1.311.2.4.1", der(child.get(), i2d_PKCS7));
+                    const auto result = pesign::analyze_bytes(attach(image(), outer.get()), opts);
+                    const auto& v = result.signatures.at(1).signers.at(0).verification;
+                    require(first(result).overall == "valid" && v.cms_signature == "valid" &&
+                            v.certificate_chain == "untrusted" && result.verification.overall == "invalid",
+                            "primary signer supplied trust to an independent signature");
+                    const auto& issue = result.issues.at(0);
+                    require(issue.code == "certificate_chain_untrusted" && issue.signature_index == 1 &&
+                            issue.signer_index == 0 && !issue.reason.empty(), "missing additional chain evidence");
+                    const std::string name = cert == self.get() ? "Test only" : "Offline test intermediate";
+                    require(std::any_of(v.details.begin(), v.details.end(), [&](const auto& message) {
+                        return message.find(name) != std::string::npos;
+                    }), "missing identity of untrusted signer or missing issuer");
+                }
+            }},
+            {"nonzero PKCS7 tail inside WIN_CERTIFICATE is not alignment padding", [&] {
+                auto p7 = fixtures.signature();
+                auto bytes = attach(image(), p7.get());
+                const auto record = image().size();
+                const auto length = der(p7.get(), i2d_PKCS7).size() + 9;
+                bytes.resize(record + ((length + 7) & ~std::size_t{7}), 0);
+                put32(bytes, security(false) + 4, static_cast<std::uint32_t>(bytes.size() - record));
+                put32(bytes, record, static_cast<std::uint32_t>(length));
+                auto opts = options(fixtures);
+                opts.strict_timestamps = true;
+                valid(pesign::analyze_bytes(bytes, opts), "single zero inside record");
+                bytes[record + length - 1] = 1;
+                const auto result = pesign::analyze_bytes(bytes, opts);
+                require(result.status == "malformed" && result.verification.overall == "invalid" &&
+                        result.errors.at(0).find("nonzero byte at payload offset " + std::to_string(length - 9))
+                            != std::string::npos, "nonzero PKCS7 tail accepted or not located");
+            }},
             {"signer identity, isolated roots and local fingerprint revocation", [&] {
                 auto opts = options(fixtures);
                 opts.verify = false;
@@ -344,6 +399,31 @@ int run(int argc, Char** argv) {
                 const auto result = pesign::analyze_bytes(der(p7.get(), i2d_PKCS7), opts);
                 valid(result, "standalone catalog");
                 require(result.subject == "catalog" && result.catalog_file.empty(), "CAT subject");
+            }},
+            {"standalone CAT budgets the CTL separately from its signature", [&] {
+                auto opts = options(fixtures);
+                opts.filename_hint = "large.cat";
+                opts.strict_timestamps = true;
+                const auto attr = tlv(0x30, concat(oid("1.2.3.4"), tlv(0x31,
+                    tlv(4, Bytes(pesign::detail::max_table_bytes, 0x44)))));
+                auto p7 = signed_catalog(fixtures, microsoft_ctl({image_hash(image())}, true, attr));
+                auto bytes = der(p7.get(), i2d_PKCS7);
+                valid(pesign::analyze_bytes(bytes, opts), "large signed CTL");
+                bytes[bytes.size() / 2] ^= 1;
+                const auto changed = pesign::analyze_bytes(bytes, opts);
+                require(first(changed).signed_content == "invalid" && changed.verification.overall == "invalid",
+                        "large CTL modification accepted");
+                auto small = catalog(fixtures, image_hash(image()));
+                unsigned_attribute(sk_PKCS7_SIGNER_INFO_value(small->d.sign->signer_info, 0),
+                                   "1.2.3.4", tlv(0x30, attr));
+                require(pesign::analyze_bytes(der(small.get(), i2d_PKCS7), opts).status == "resource_exhausted",
+                        "large unsigned attribute counted as signed CTL");
+                bytes.assign(pesign::detail::max_table_bytes + 1, 0x30);
+                require(pesign::analyze_bytes(bytes, opts).status == "resource_exhausted",
+                        "file extension bypassed signature limit");
+                bytes.resize(64u * 1024u * 1024u + 1);
+                require(pesign::analyze_bytes(bytes, opts).status == "resource_exhausted",
+                        "unbounded standalone catalog");
             }},
             {"WIM signature extent and digest", [&] {
                 Bytes wim(256, 0);
@@ -570,6 +650,97 @@ int run(int argc, Char** argv) {
                 ssl_check(PKCS7_SIGNER_INFO_sign(wrong_signer) == 1, "sign wrong contentType");
                 require(first(pesign::analyze_bytes(attach(image(), wrong_type.get()), options(fixtures))).cms_signature != "valid",
                         "authenticated contentType mismatch accepted");
+            }},
+            {"historical CA compatibility needs the actual trusted root and a valid chain at signing time", [&] {
+                // Public, expired certificates only. The PEM is never loaded as a trust bundle.
+                const auto chain = pesign::detail::read_file(std::filesystem::u8path(__FILE__).parent_path() /
+                                                             "historical-chain.pem");
+                auto input = own<BIO, BIO_free_all>(BIO_new_mem_buf(chain.data(), static_cast<int>(chain.size())),
+                                                   "historical certificates");
+                const auto read_cert = [&] {
+                    return own<X509, X509_free>(PEM_read_bio_X509(input.get(), nullptr, nullptr, nullptr), "read chain");
+                };
+                auto leaf = read_cert(), issuer = read_cert(), root = read_cert();
+                auto bag = own<STACK_OF(X509), free_cert_stack>(sk_X509_new_null(), "historical certificate stack");
+                ssl_check(sk_X509_push(bag.get(), issuer.get()) && sk_X509_push(bag.get(), root.get()), "chain bag");
+                auto opts = options(fixtures);
+                constexpr std::time_t when = 1262304000; // 2010-01-01 UTC
+                const auto verify = [&](std::time_t time) {
+                    pesign::detail::AnalysisContext context(opts);
+                    return pesign::detail::verify_chain(leaf.get(), bag.get(), context, time, false);
+                };
+                require(verify(when).status == "untrusted", "embedded historical root acquired trust");
+                opts.ca_file = fixtures.directory / "historical-root.pem";
+                pem(opts.ca_file, root.get());
+                const auto good = verify(when);
+                require(good.status == "trusted" && good.chain.size() == 3 && good.error_code == X509_V_OK,
+                        "historical chain at signing time");
+                require(verify(verification_time).error_code == X509_V_ERR_CERT_HAS_EXPIRED,
+                        "expired historical chain accepted");
+                auto isolated = opts;
+                isolated.offline_roots = opts.ca_file;
+                isolated.ca_file.clear();
+                bool rejected = false;
+                try {
+                    pesign::detail::AnalysisContext context(isolated);
+                    pesign::detail::configure_trust(context);
+                } catch (const pesign::ParseError&) { rejected = true; }
+                require(rejected, "historical certificate admitted to isolated CA bundle");
+                ssl_check(X509_sign(leaf.get(), fixtures.signer_key.get(), EVP_sha256()) > 0, "incorrect issuer key");
+                require(verify(when).error_code == X509_V_ERR_CERT_SIGNATURE_FAILURE,
+                        "historical anchor skipped certificate signature check");
+            }},
+            {"other roots without CA constraints remain invalid", [&] {
+                auto root = certificate(fixtures.root_key.get(), 1, "Offline test root", nullptr, nullptr, nullptr, true);
+                for (int nid : {NID_basic_constraints, NID_key_usage})
+                    X509_EXTENSION_free(X509_delete_ext(root.get(), X509_get_ext_by_NID(root.get(), nid, -1)));
+                ssl_check(X509_sign(root.get(), fixtures.root_key.get(), EVP_sha256()) > 0, "sign non-CA");
+                auto opts = options(fixtures);
+                opts.ca_file = fixtures.directory / "missing-constraints.pem";
+                pem(opts.ca_file, root.get());
+                auto message = fixtures.signature();
+                const auto bad = pesign::analyze_bytes(attach(image(), message.get()), opts);
+                require(first(bad).error_code == X509_V_ERR_INVALID_CA && bad.verification.overall == "invalid",
+                        "unrelated CA restriction skipped");
+            }},
+            {"critical Microsoft Application Policies must mirror explicit code signing EKUs", [&] {
+                constexpr auto policies = "1.3.6.1.4.1.311.21.10";
+                const auto code = tlv(0x30, oid("1.3.6.1.5.5.7.3.3"));
+                const auto extra = tlv(0x30, oid("1.3.6.1.4.1.311.76.3.1"));
+                const auto both = tlv(0x30, concat(extra, code));
+                auto opts = options(fixtures);
+                opts.strict_timestamps = true;
+                const auto check = [&](const Bytes& data, bool expected, const char* other = nullptr,
+                                       const char* eku = "codeSigning,1.3.6.1.4.1.311.76.3.1") {
+                    auto leaf = certificate(fixtures.signer_key.get(), 99, "App", fixtures.intermediate.get(),
+                                            fixtures.intermediate_key.get(), eku);
+                    critical_extension(leaf.get(), policies, data);
+                    if (other) critical_extension(leaf.get(), other, both);
+                    ssl_check(X509_sign(leaf.get(), fixtures.intermediate_key.get(), EVP_sha256()) > 0, "sign leaf");
+                    auto message = fixtures.signature(leaf.get());
+                    const auto bytes = attach(image(), message.get());
+                    const auto result = pesign::analyze_bytes(bytes, opts);
+                    require((first(result).certificate_chain == "trusted") == expected &&
+                            (result.verification.overall == "valid") == expected, "application policy mismatch");
+                    if (expected) {
+                        auto late = opts;
+                        late.verification_time = 2210000000LL;
+                        require(first(pesign::analyze_bytes(bytes, late)).certificate_chain != "trusted",
+                                "extension handling skipped expiry");
+                    }
+                };
+                check(both, true);
+                check(tlv(0x30, code), false);
+                check(tlv(0x30, extra), false);
+                check(tlv(0x30, concat(code, code)), false);
+                check(tlv(0x30, concat(code, tlv(0x30, concat(oid("1.3.6.1.4.1.311.76.3.1"),
+                    tlv(0x30, {}))))), false);
+                check(concat(both, {0}), false);
+                check({}, false);
+                check(both, false, "1.2.3.4.777");
+                check(both, false, policies);
+                check(both, false, nullptr, nullptr);
+                check(tlv(0x30, extra), false, nullptr, "1.3.6.1.4.1.311.76.3.1");
             }},
             {"untrusted root and missing intermediate", [&] {
                 auto p7 = fixtures.signature();

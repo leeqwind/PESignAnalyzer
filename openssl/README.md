@@ -205,6 +205,13 @@ PESignAnalyzerOpenSSL --json --offline-roots roots.pem --revoked-certificates re
 - Linux：OpenSSL 默认 CA 文件/目录，取决于安装环境及 OpenSSL 配置。
 - --ca-file / --ca-dir 增加显式根，--no-system-roots 仅使用这些根。
   不把签名内嵌的自签证书自动视为可信。
+- 1997 年的 Microsoft Root Authority 缺少 Basic Constraints。仅在 OpenSSL 已从
+  信任库选中该链末端锚点，且证书 SHA-256 与历史证书完全一致时，按信任锚处理
+  这一项缺失。指纹本身不授予信任。中间 CA、用途、有效期、签名和显式拒绝检查仍生效。
+  `--offline-roots` 仍要求输入的每张根证书满足自签 CA 约束。
+- 对代码签名叶证书的关键 Microsoft Application Policies（`1.3.6.1.4.1.311.21.10`），
+  仅支持无限定符、无重复、与关键 EKU 集合完全一致且明确包含代码签名用途的形式。
+  排除通配用途、CA 和时间戳签名者。其他无法处理的关键扩展仍会导致拒绝。
 - 签者链检查代码签名用途；RFC 3161 TSA 叶证书要求唯一的 timeStamping EKU，
   PKCS#9 叶证书也必须允许时间戳用途。兼容 Microsoft 非 critical EKU 的时间戳。
   可信时间戳允许在历史时刻验证签者链。
@@ -257,6 +264,11 @@ verificationTime、实际 chain 及 details。
 `verificationResult.overall` 要求结构完整且所有签名、所有签名者均通过。
 其余顶层 verificationResult 字段仍表示首个签名的首个签名者。
 任一无效签名都导致验签失败，其他项均通过而吊销状态未知时返回 indeterminate。
+同一文件的其他签名通过时，仍需检查每个签名者的 `verification.details` 和
+`issues` 中的签名及签名者索引。链不完整时报告缺失的签发者，自签叶证书未获信任时
+报告对应主体。Windows 默认选中的签名通过并不保证其余签名也通过。
+外层 PKCS#7 后最多允许 7 个零字节，嵌套签名不接受尾随字节。非零尾部按 PKCS#7
+载荷起点报告首个异常字节的偏移，与 WIN_CERTIFICATE 记录外的对齐填充分开检查。
 未验证时 verification 为 not_performed，退出 0 仅表示解析成功。
 
 | 字段 | 解释 |
@@ -332,7 +344,10 @@ format_tests.cpp 覆盖安装包流和元数据、应用包 ZIP64 及块映射�
 128 MiB 展开数据。应用包和子包共用额度，块映射和内容类型 XML 各限 8 MiB。
 脚本最多 16 MiB，RDP 最多 8 MiB。
 解析元数据预算 16 MiB（最坏 JSON 转义估算），字段最大 4 KiB。
-Catalog 扫描最多 100000 文件；网络仅 HTTP/HTTPS、最多 3 次重定向、
+单个 Catalog 文件最多 64 MiB，扫描最多 100000 个文件，每个 CTL 最多 100000 个成员。
+独立 CAT 超过 8 MiB 时，先按 DER 结构定位 SignedData 内的 Microsoft CTL，
+其余数据仍限 8 MiB，嵌套签名另限累计 8 MiB。验签仍需核对完整 CTL 内容和签名。
+网络仅 HTTP/HTTPS、最多 3 次重定向、
 每链最多 32 请求，响应大小及累计时间受限。文件当前整体读取。
 支持完整 direct IDP 范围和 base/delta CRL 配对、freshestCRL 检索及认证的 hold/release。
 分区理由、间接 CRL 或无法安全确认的扩展返回 unknown。

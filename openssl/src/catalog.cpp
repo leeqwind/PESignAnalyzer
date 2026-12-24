@@ -140,11 +140,11 @@ std::filesystem::path discover(const std::vector<std::uint8_t>& pe,
                 std::vector<std::uint8_t> payload;
                 const auto& path = iterator->path();
                 const bool possible = index.candidate(path.native(), digests, [&](const pesign_catalog::VisitMember& visit) {
-                    payload = read_file(path, 64u * 1024u * 1024u);
+                    payload = read_file(path, max_catalog_bytes);
                     return read_members(payload, visit);
                 });
                 if (!possible) continue;
-                if (payload.empty()) payload = read_file(path, 64u * 1024u * 1024u);
+                if (payload.empty()) payload = read_file(path, max_catalog_bytes);
                 if (contains_digest(payload, digests)) {
                     matched = std::move(payload);
                     return path;
@@ -272,6 +272,33 @@ bool visit_members(View encoded, const pesign_catalog::VisitMember& visit) {
 }
 } // namespace
 
+// A standalone catalog includes the signed member list. Before decoding a
+// large PKCS#7 object, exempt only the CTL in SignedData.encapContentInfo
+// from the signature budget. This check confers no validity or membership.
+bool catalog_within_limits(const std::vector<std::uint8_t>& bytes) {
+    if (bytes.size() <= max_table_bytes) return true;
+    if (bytes.size() > max_catalog_bytes) return false;
+    const auto single = [](View view, unsigned tag, Element& out) {
+        std::size_t pos = 0;
+        return next(view, pos, out) && out.tag == tag && pos == view.size;
+    };
+    Element outer, type, wrapper, signed_data, field, content_info, ctl;
+    std::size_t pos = 0;
+    if (!next({bytes.data(), bytes.size()}, pos, outer) || outer.tag != 0x30 ||
+        bytes.size() - pos > 7 || !pair_fields(outer.body, type, wrapper) ||
+        oid(type) != "1.2.840.113549.1.7.2" || wrapper.tag != 0xa0 ||
+        !single(wrapper.body, 0x30, signed_data)) return false;
+    pos = 0;
+    if (!next(signed_data.body, pos, field) || field.tag != 2 ||
+        !next(signed_data.body, pos, field) || field.tag != 0x31 ||
+        !next(signed_data.body, pos, content_info) || content_info.tag != 0x30 ||
+        !pair_fields(content_info.body, type, wrapper) ||
+        oid(type) != "1.3.6.1.4.1.311.10.1" || wrapper.tag != 0xa0) return false;
+    pos = 0;
+    return next(wrapper.body, pos, ctl) && pos == wrapper.body.size &&
+           (ctl.tag == 0x30 || ctl.tag == 4) && bytes.size() - ctl.encoded.size <= max_table_bytes;
+}
+
 bool catalog_content_valid(const std::uint8_t* data, std::size_t size) {
     return visit_members({data, size}, [](const std::uint8_t*, std::size_t) {});
 }
@@ -321,7 +348,7 @@ Analysis analyze_with_options(const std::vector<std::uint8_t>& bytes,
         std::vector<std::uint8_t> payload;
         if (catalog.empty()) catalog = discover(bytes, options, !file.empty(), result, payload);
         else {
-            payload = read_file(catalog, 64u * 1024u * 1024u);
+            payload = read_file(catalog, max_catalog_bytes);
             if (!contains_digest(payload, candidate_digests(bytes, options))) {
                 result.errors.push_back("Input file is not a member of the specified catalog: " + utf8(catalog));
                 if (verify) {

@@ -50,6 +50,7 @@ void verify_pkcs7(const std::uint8_t* data, std::size_t size,
     std::size_t certificate_record, const std::vector<std::uint8_t>& pe,
     const AnalysisContext& options, Analysis& result, bool catalog = false);
 
+bool catalog_within_limits(const std::vector<std::uint8_t>& bytes);
 bool catalog_content_valid(const std::uint8_t* data, std::size_t size);
 bool catalog_content_contains(const std::uint8_t* data, std::size_t size,
     const std::vector<std::uint8_t>& digest);

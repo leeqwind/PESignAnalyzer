@@ -476,8 +476,13 @@ Handle<PKCS7, PKCS7_free> decode_pkcs7(Bytes bytes, bool nested, Analysis& resul
         return output;
     }
     const auto padding = static_cast<std::size_t>(bytes.data + bytes.size - cursor);
-    if (padding > (nested ? 0u : 7u) || !only_zero_tail(cursor, bytes.data + bytes.size)) {
-        error(result, context, "invalid padding after PKCS#7 encoding");
+    const auto* end = bytes.data + bytes.size;
+    const auto* nonzero = std::find_if(cursor, end, [](unsigned char byte) { return byte != 0; });
+    if (padding > (nested ? 0u : 7u) || nonzero != end) {
+        const auto reason = nonzero != end ?
+            "nonzero byte at payload offset " + std::to_string(nonzero - bytes.data) :
+            "excess zero bytes (" + std::to_string(padding) + ")";
+        error(result, context, "invalid padding after PKCS#7 encoding: " + reason);
         output.reset();
     }
     if (output && (!PKCS7_type_is_signed(output.get()) || !output->d.sign)) {
@@ -843,7 +848,7 @@ void parse_pkcs7(const std::uint8_t* data, std::size_t size,
                  std::size_t* remaining_input) {
     MetadataBudget budget(result);
     if (remaining_input) budget.remaining_input = *remaining_input;
-    else if (size > max_table_bytes) budget.remaining_input = size + max_table_bytes; // External catalog.
+    else if (size > max_table_bytes) budget.remaining_input = size + max_table_bytes; // Catalog plus nested input.
     parse_signature({data, size}, certificate_record, -1, -1, 0, result, budget, chain_options);
     if (remaining_input) *remaining_input = budget.remaining_input;
     if (!result.signatures.empty() && result.signature_type == "none") result.signature_type = "embedded";

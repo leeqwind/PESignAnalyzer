@@ -114,7 +114,12 @@ bool analyze_subject(const Bytes& bytes, const std::string& filename, AnalysisCo
         data = payload.data();
         size = payload.size();
     }
-    if (size > max_table_bytes) return fail("resource_exhausted", "Signature exceeds 8 MiB");
+    if (result.subject == "catalog") {
+        if (!catalog_within_limits(bytes))
+            return fail("resource_exhausted", "Catalog exceeds 64 MiB or cannot fit its non-CTL data within 8 MiB");
+    } else if (size > max_table_bytes) {
+        return fail("resource_exhausted", "Signature exceeds 8 MiB");
+    }
     parse_pkcs7(data, size, 0, result, resolve_chains ? &options : nullptr);
     if (verify && !result.signatures.empty()) verify_pkcs7(data, size, 0, bytes, options, result);
     return true;
