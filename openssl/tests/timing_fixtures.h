@@ -9,7 +9,9 @@ enum class TimingCase {
     wrong_reference_issuer, expired, not_yet_valid, shifted_validity, sha1_signature, short_signature, shifted_legacy,
     unknown_attribute, unknown_policy, wrong_path,
     wrong_first, wrong_imprint, standard, wrong_tag, fractional_expiry, malformed_bits,
-    v1_match, v1_changed, v1_missing, v1_wrong_first
+    v1_match, v1_changed, v1_missing, v1_wrong_first, v1_wrong_serial, v1_legacy, v1_shifted,
+    other_clock, legacy_clock_only, dual, dual_path, dual_wrong_path, dual_wrong_first, dual_wrong_serial,
+    dual_changed, dual_duplicate, dual_wrong_v2, dual_weak_v2, dual_v1_only
 };
 
 inline Bytes join(std::initializer_list<Bytes> fields) {
@@ -45,14 +47,18 @@ inline Bytes add_timing_certificate(const Bytes& cms, const Bytes& choice) {
 inline void attach_timing(PKCS7* p7, const Fixtures& f, TimingCase test) {
     const auto name = [](X509_NAME* dn) { return tlv(0xa4, der(dn, i2d_X509_NAME)); };
     const auto holder_name = name(X509_get_subject_name(test == TimingCase::wrong_name ? f.code.get() : f.tsa.get()));
-    const auto issuer_name = name(X509_get_subject_name(test == TimingCase::wrong_issuer ? f.root.get() : f.intermediate.get()));
+    const bool other_clock = test == TimingCase::other_clock || test == TimingCase::v1_shifted ||
+                             test == TimingCase::v1_legacy;
+    const auto issuer_name = name(X509_get_subject_name(test == TimingCase::wrong_issuer || other_clock ?
+                                                        f.root.get() : f.intermediate.get()));
     auto holder_hash = hash(der(f.tsa.get(), i2d_X509), EVP_sha1());
     if (test == TimingCase::wrong_holder) holder_hash.back() ^= 1;
     const auto digest_info = tlv(0xa2, join({{10,1,1}, tlv(0x30, oid("1.3.14.3.2.26")),
                                             tlv(3, concat({0}, holder_hash))}));
     const auto holder = tlv(0x30, concat(tlv(0xa1, holder_name), digest_info));
-    const bool sha1 = test == TimingCase::sha1_signature || test == TimingCase::shifted_legacy;
-    const bool shifted = test == TimingCase::shifted_validity || test == TimingCase::shifted_legacy;
+    const bool sha1 = test == TimingCase::sha1_signature || test == TimingCase::shifted_legacy || other_clock;
+    const bool shifted = test == TimingCase::shifted_validity || test == TimingCase::shifted_legacy ||
+                         test == TimingCase::other_clock || test == TimingCase::v1_shifted;
     const auto alg = tlv(0x30, concat(oid(sha1 ? "1.2.840.113549.1.1.5" : "1.2.840.113549.1.1.11"), {5,0}));
     const auto when = [](std::string s) { return tlv(0x18, Bytes(s.begin(), s.end())); };
     const auto start = when(test == TimingCase::not_yet_valid ? "20260102040000Z" : "20260102000000Z");
@@ -62,7 +68,8 @@ inline void attach_timing(PKCS7* p7, const Fixtures& f, TimingCase test) {
     const auto pair = tlv(0x30, concat(serial, {2,1,0}));
     const auto metric = tlv(0x30, concat(oid(test == TimingCase::unknown_attribute ? "1.2.3.9" :
         "1.3.6.1.4.1.601.10.4.1"), tlv(0x31, tlv(0x30, join({pair, pair, pair, pair})))));
-    const auto clock = tlv(0x30, oid("1.3.6.1.4.1.601.10.3.2"));
+    const auto clock = tlv(0x30, oid(other_clock || test == TimingCase::legacy_clock_only ?
+                                     "1.3.6.1.4.1.601.10.3.1" : "1.3.6.1.4.1.601.10.3.2"));
     const auto policy = tlv(0x30, concat(oid("1.3.6.1.4.1.601.10.4.2"),
         tlv(0x31, tlv(0x30, join({clock, tlv(0xa0, pair), tlv(0xa1, pair)})))));
     const auto make_info = [&](const Bytes& from, const Bytes& to) {
@@ -86,21 +93,43 @@ inline void attach_timing(PKCS7* p7, const Fixtures& f, TimingCase test) {
     const auto attached = shifted ? make_info(when("20260102080000Z"), when("20260103080000Z")) : info;
     auto choice = tlv(0xa1, join({attached, alg, bits}));
     const bool v1 = test == TimingCase::v1_match || test == TimingCase::v1_changed ||
-                    test == TimingCase::v1_missing || test == TimingCase::v1_wrong_first;
+                    test == TimingCase::v1_missing || test == TimingCase::v1_wrong_first ||
+                    test == TimingCase::v1_wrong_serial || test == TimingCase::v1_shifted ||
+                    test == TimingCase::v1_legacy;
     if (test == TimingCase::changed || test == TimingCase::v1_changed) choice.back() ^= 1;
     auto reference = tlv(4, hash(test == TimingCase::wrong_tag ? choice : ac, v1 ? EVP_sha1() : EVP_sha256()));
-    if (test == TimingCase::sha384 || test == TimingCase::weak_id) {
+    if (test == TimingCase::dual_wrong_v2) reference.back() ^= 1;
+    if (test == TimingCase::sha384 || test == TimingCase::weak_id || test == TimingCase::dual_weak_v2) {
         const auto* md = test == TimingCase::sha384 ? EVP_sha384() : EVP_sha1();
         const auto alg_id = tlv(0x30, der(OBJ_nid2obj(EVP_MD_get_type(md)), i2d_ASN1_OBJECT));
         reference = concat(alg_id, tlv(4, hash(ac, md)));
     }
     if (test != TimingCase::valid && !shifted) {
         auto ref_name = test == TimingCase::wrong_reference_issuer ? holder_name : issuer_name;
-        auto ref_serial = test == TimingCase::wrong_serial ? Bytes{2,1,8} : serial;
+        auto ref_serial = test == TimingCase::wrong_serial || test == TimingCase::v1_wrong_serial ? Bytes{2,1,8} : serial;
         reference = concat(reference, tlv(0x30, concat(tlv(0x30, ref_name), ref_serial)));
     }
     auto ids = tlv(0x30, reference);
     if (test == TimingCase::duplicate) ids = concat(ids, ids);
+    Bytes additional_v1;
+    if (test >= TimingCase::dual) {
+        auto ess = own<ESS_SIGNING_CERT, ESS_SIGNING_CERT_free>(
+            OSSL_ESS_signing_cert_new_init(test == TimingCase::dual_wrong_first ? f.code.get() : f.tsa.get(),
+                                           nullptr, 1), "simultaneous ESS v1");
+        auto entries = content_bytes(content_bytes(der(ess.get(), i2d_ESS_SIGNING_CERT)));
+        auto hash1 = hash(ac, EVP_sha1());
+        if (test == TimingCase::dual_changed) hash1.front() ^= 1;
+        const auto number = test == TimingCase::dual_wrong_serial ? Bytes{2,1,9} : serial;
+        const auto entry = tlv(0x30, concat(tlv(4, hash1), tlv(0x30, concat(tlv(0x30, issuer_name), number))));
+        entries = concat(entries, entry);
+        if (test == TimingCase::dual_duplicate) entries = concat(entries, entry);
+        if (test == TimingCase::dual_path || test == TimingCase::dual_wrong_path) {
+            auto* ca = test == TimingCase::dual_path ? f.intermediate.get() : f.code.get();
+            entries = concat(entries, tlv(0x30, tlv(4, hash(der(ca, i2d_X509), EVP_sha1()))));
+        }
+        if (test == TimingCase::dual_v1_only) ids.clear();
+        additional_v1 = tlv(0x30, tlv(0x30, entries));
+    }
     auto* primary = sk_PKCS7_SIGNER_INFO_value(p7->d.sign->signer_info, 0);
     auto value = signature_bytes(primary);
     if (test == TimingCase::wrong_imprint) value.front() ^= 1;
@@ -108,7 +137,7 @@ inline void attach_timing(PKCS7* p7, const Fixtures& f, TimingCase test) {
         test == TimingCase::fractional_expiry ? "20260102030405.001Z" : "20260102030405Z",
         false, test == TimingCase::wrong_first || test == TimingCase::v1_wrong_first ? f.code.get() : nullptr,
         test == TimingCase::mixed ? f.intermediate.get() : test == TimingCase::wrong_path ? f.code.get() : nullptr,
-        false, ids, test == TimingCase::unknown_policy ? "1.2.3.4.5" : "1.3.6.1.4.1.601.10.3.1", v1);
+        false, ids, test == TimingCase::unknown_policy ? "1.2.3.4.5" : "1.3.6.1.4.1.601.10.3.1", v1, additional_v1);
     if (test != TimingCase::missing && test != TimingCase::v1_missing) token = add_timing_certificate(token, choice);
     unsigned_attribute(primary, test == TimingCase::standard ? "1.2.840.113549.1.9.16.2.14" : timestamp_oid, token);
 }

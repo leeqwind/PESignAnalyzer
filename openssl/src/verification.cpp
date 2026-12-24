@@ -443,22 +443,25 @@ bool check_ess(CMS_SignerInfo* signer, const ChainResult& verified_chain, bool o
     if (OSSL_ESS_check_signing_certs(first.get(), second.get(), candidates.get(), 1) == 1) return true;
     if (only_signer || !timing || verified_chain.status != "trusted" ||
         verified_chain.revocation == "revoked" || sk_X509_num(candidates.get()) < 2) return false;
-    if (!v2) {
-        diagnose_timing_v1(timing->token, timing->info, attribute_bytes(v1), timing->failures);
+    // Keep the original first TSA ID and all remaining X.509 constraints
+    // in each signed attribute. Never turn an AC into a trust anchor.
+    TimingReferences remaining;
+    if (!resolve_timing_references(timing->token, timing->info, sk_X509_value(candidates.get(), 0),
+                                   sk_X509_value(candidates.get(), 1), attribute_bytes(v1), attribute_bytes(v2),
+                                   remaining, timing->failures)) return false;
+    ERR_clear_error();
+    if (v1) {
+        const auto* cursor = remaining.v1.data();
+        first.reset(d2i_ESS_SIGNING_CERT(nullptr, &cursor, static_cast<long>(remaining.v1.size())));
+        if (!first || cursor != remaining.v1.data() + remaining.v1.size()) return false;
+    }
+    const auto* cursor = remaining.v2.data();
+    second.reset(d2i_ESS_SIGNING_CERT_V2(nullptr, &cursor, static_cast<long>(remaining.v2.size())));
+    if (!second || cursor != remaining.v2.data() + remaining.v2.size()) return false;
+    if (OSSL_ESS_check_signing_certs(first.get(), second.get(), candidates.get(), 1) != 1) {
+        timing->failures.emplace_back("Unresolved ESS certificate reference after checking timing metadata");
         return false;
     }
-
-    // An AC cannot be added to the X.509 trust path. Resolve its signed
-    // reference separately, then require OpenSSL to verify everything else.
-    std::vector<unsigned char> remaining;
-    if (!resolve_timing_reference(timing->token, timing->info, sk_X509_value(candidates.get(), 0),
-                                  sk_X509_value(candidates.get(), 1), attribute_bytes(v2),
-                                  remaining, timing->failures)) return false;
-    ERR_clear_error();
-    const unsigned char* cursor = remaining.data();
-    second.reset(d2i_ESS_SIGNING_CERT_V2(nullptr, &cursor, static_cast<long>(remaining.size())));
-    if (!second || cursor != remaining.data() + remaining.size() ||
-        OSSL_ESS_check_signing_certs(first.get(), second.get(), candidates.get(), 1) != 1) return false;
     timing->resolved = true;
     return true;
 }
@@ -560,9 +563,11 @@ TimestampResult rfc3161(Bytes raw, Bytes original_signature, STACK_OF(X509)* add
             }
             return result;
         }
-        result.details.push_back("Microsoft Authenticode compatibility: the first ESS certificate hash and "
-                                 "issuerSerial are verified; additional ESS certificate or attribute-certificate "
-                                 "references could not be validated and are ignored: " + timing.failures.front());
+        for (const auto& error : timing.failures) {
+            result.details.push_back("Microsoft Authenticode compatibility: the first ESS certificate hash and "
+                                     "issuerSerial are verified; additional ESS certificate or attribute-certificate "
+                                     "references could not be validated and are ignored: " + error);
+        }
     } else if (timing.resolved) {
         result.details.push_back("Verified signed ESSCertIDv2 timing attribute certificate reference, TSA holder, "
             "issuer name and validity at genTime. Timing metadata only. The attribute certificate issuer signature "

@@ -8,15 +8,15 @@
 
 namespace pesign::detail {
 
-// Diagnostic only. An ESS v1 attribute certificate may never supply trust.
-void diagnose_timing_v1(asn1::Bytes token, TS_TST_INFO* info, asn1::Bytes signing_certificate,
-                        std::vector<std::string>& failures);
+struct TimingReferences {
+    std::vector<unsigned char> v1, v2;
+};
 
-// Called only for a verified Authenticode TSA signature. Resolve one signed
-// timing metadata reference and return every remaining X.509 constraint for
-// OpenSSL to verify, including the original first ESSCertIDv2.
-bool resolve_timing_reference(asn1::Bytes token, TS_TST_INFO* info, X509* tsa, X509* issuer,
-                              asn1::Bytes signing_certificate_v2,
-                              std::vector<unsigned char>& x509_references, std::vector<std::string>& failures);
+// Return the remaining X.509 constraints only for a verified Authenticode
+// TSA and a timing certificate bound by ESSCertIDv2. A simultaneous ESS v1
+// may constrain the same certificate but cannot independently authorize it.
+bool resolve_timing_references(asn1::Bytes token, TS_TST_INFO* info, X509* tsa, X509* issuer,
+                               asn1::Bytes v1, asn1::Bytes v2, TimingReferences& remaining,
+                               std::vector<std::string>& failures);
 
 } // namespace pesign::detail

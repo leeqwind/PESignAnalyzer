@@ -835,6 +835,42 @@ int run(int argc, Char** argv) {
                             "accepted invalid timing reference case " + std::to_string(static_cast<int>(test)));
                 }
             }},
+            {"Simultaneous ESS v1 and v2 must bind the same verified timing certificate", [&] {
+                auto strict = options(fixtures);
+                strict.strict_timestamps = true;
+                for (const auto test : {TimingCase::dual, TimingCase::dual_path})
+                    valid(pesign::analyze_bytes(timing_sample(fixtures, test), strict), "dual ESS binding");
+                for (const auto test : {TimingCase::dual_wrong_path, TimingCase::dual_wrong_first,
+                        TimingCase::dual_wrong_serial, TimingCase::dual_changed, TimingCase::dual_duplicate,
+                        TimingCase::dual_wrong_v2, TimingCase::dual_weak_v2, TimingCase::dual_v1_only}) {
+                    const auto result = pesign::analyze_bytes(timing_sample(fixtures, test), strict);
+                    require(first(result).timestamp == "invalid" && result.verification.overall == "invalid",
+                            "inconsistent simultaneous ESS references accepted");
+                }
+            }},
+            {"Timing diagnostics distinguish an independent clock from the TSA issuer", [&] {
+                auto strict = options(fixtures);
+                strict.strict_timestamps = true;
+                const auto check = [&](TimingCase test, std::initializer_list<const char*> reasons) {
+                    const auto result = pesign::analyze_bytes(timing_sample(fixtures, test), strict);
+                    const auto& v = first(result);
+                    require(v.timestamp == "invalid" && v.overall == "invalid", "invalid timing metadata accepted");
+                    for (const auto* reason : reasons)
+                        require(std::count_if(v.details.begin(), v.details.end(), [&](const auto& line) {
+                            return line.find(reason) != std::string::npos;
+                        }) == 1, std::string("missing or duplicate timing diagnostic: ") + reason);
+                };
+                const char* other = "attribute issuer differs from TSA issuer";
+                const char* weak = "sha1WithRSAEncryption";
+                const char* legacy = "Unsupported legacy timing clock policy 1.3.6.1.4.1.601.10.3.1";
+                check(TimingCase::legacy_clock_only, {legacy});
+                check(TimingCase::other_clock, {other, legacy, weak, "before notBefore", "Timing certificate ESS digest mismatch"});
+                check(TimingCase::v1_legacy, {other, legacy, weak, "ESS v1 SHA-1 digest matches", "SHA-2"});
+                check(TimingCase::v1_shifted, {other, legacy, weak, "before notBefore", "ESS v1 SHA-1 digest mismatch"});
+                check(TimingCase::v1_wrong_serial, {"ESS issuerSerial mismatch"});
+                check(TimingCase::fractional_expiry, {"after notAfter"});
+                check(TimingCase::shifted_legacy, {"128 bytes", weak, "before notBefore", "ESS digest mismatch"});
+            }},
             {"Strict CAB timestamps report timing validity and ESS digest failures independently", [&] {
                 auto strict = options(fixtures);
                 strict.strict_timestamps = true;
@@ -939,9 +975,15 @@ int run(int argc, Char** argv) {
                     const auto normal = pesign::analyze_bytes(bytes, options(fixtures));
                     require((first(normal).overall == "valid") == (test != TimingCase::v1_wrong_first),
                             "ESS v1 compatibility changed");
+                    const auto& details = first(normal).details;
+                    require(std::any_of(details.begin(), details.end(), [&](const auto& d) {
+                        return d.find(reason) != std::string::npos;
+                    }), "ESS v1 compatibility lost the reference diagnostic");
                 };
                 check(TimingCase::v1_match, "ESS v1 SHA-1 digest matches");
                 check(TimingCase::v1_changed, "ESS v1 SHA-1 digest mismatch");
+                check(TimingCase::v1_legacy, "ESS v1 SHA-1 digest matches");
+                check(TimingCase::v1_shifted, "ESS v1 SHA-1 digest mismatch");
                 check(TimingCase::v1_missing, "ESS v1: Missing timestamp attribute certificate");
                 check(TimingCase::v1_wrong_first, "first ESS certificate binding");
             }},

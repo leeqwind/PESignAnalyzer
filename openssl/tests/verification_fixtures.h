@@ -334,7 +334,8 @@ inline Bytes timestamp(X509* cert, EVP_PKEY* key, X509* intermediate, const Byte
                        const char* time = "20260102030405Z", bool key_id = false,
                        X509* bound_cert = nullptr, X509* extra_reference = nullptr,
                        bool wrong_issuer_serial = false, const Bytes& extra_ids = {},
-                       const char* policy = "1.2.3.4.5", bool ess_v1 = false) {
+                       const char* policy = "1.2.3.4.5", bool ess_v1 = false,
+                       const Bytes& additional_v1 = {}) {
     const auto content = timestamp_info(signature, time, policy);
     auto cms = own<CMS_ContentInfo, CMS_ContentInfo_free>(
         CMS_sign(nullptr, nullptr, nullptr, nullptr, CMS_PARTIAL | CMS_BINARY), "CMS timestamp");
@@ -370,6 +371,10 @@ inline Bytes timestamp(X509* cert, EVP_PKEY* key, X509* intermediate, const Byte
     }
     ssl_check(CMS_signed_add1_attr_by_NID(cms_signer, ess_v1 ? NID_id_smime_aa_signingCertificate : NID_id_smime_aa_signingCertificateV2,
         V_ASN1_SEQUENCE, ess_bytes.data(), static_cast<int>(ess_bytes.size())) == 1, "ESS attribute");
+    if (!additional_v1.empty())
+        ssl_check(CMS_signed_add1_attr_by_NID(cms_signer, NID_id_smime_aa_signingCertificate,
+            V_ASN1_SEQUENCE, additional_v1.data(), static_cast<int>(additional_v1.size())) == 1,
+            "simultaneous ESS v1 attribute");
     if (intermediate) ssl_check(CMS_add1_cert(cms.get(), intermediate) == 1, "CMS intermediate");
     auto input = own<BIO, BIO_free_all>(BIO_new_mem_buf(content.data(), static_cast<int>(content.size())),
                                       "CMS input");
