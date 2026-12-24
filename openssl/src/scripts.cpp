@@ -7,7 +7,6 @@ using Text = std::u16string;
 using View = std::u16string_view;
 
 void encode(Bytes& out, View text) {
-    out.reserve(out.size() + 2 * text.size());
     for (const auto unit : text) little(out, unit, 2);
 }
 
@@ -128,6 +127,7 @@ Bytes split_script(View text, const Markers& m, Bytes& content, std::string& bin
         check(end == text.size() || text[end] == '\n', "Invalid script signature ending");
         if (m.wsh) binding_error = "WSH signature lacks its terminating CRLF";
     }
+    content.reserve(2 * (start + text.size() - end) + (m.wsh ? 4 : 0));
     encode(content, text.substr(0, start));
     encode(content, text.substr(end));
     if (m.wsh) little(content, start, 4);
@@ -146,17 +146,18 @@ Text lower(View name) {
 Bytes decode_base64(std::string_view input) {
     limit(input.size() <= 4 * ((max_table_bytes + 2) / 3));
     check(!input.empty() && input.size() % 4 == 0, "Invalid Base64 length");
-    auto n = input.size();
-    if (input[n - 1] == '=') --n;
-    if (input[n - 1] == '=') --n;
-    for (const char c : input.substr(0, n))
+    auto body = input;
+    if (body.back() == '=') body.remove_suffix(1);
+    if (body.back() == '=') body.remove_suffix(1);
+    for (const char c : body)
         check((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
               (c >= '0' && c <= '9') || c == '+' || c == '/', "Invalid Base64 character");
     Bytes out(3 * (input.size() / 4));
     int count = EVP_DecodeBlock(out.data(), reinterpret_cast<const unsigned char*>(input.data()),
                                 static_cast<int>(input.size()));
     check(count == static_cast<int>(out.size()), "Base64 decoding failed");
-    out.resize(out.size() - (input.size() - n));
+    // EVP_DecodeBlock emits three bytes per quartet, including zero padding.
+    for (auto i = body.size(); i < input.size(); ++i) out.pop_back();
     limit(out.size() <= max_table_bytes);
     return out;
 }

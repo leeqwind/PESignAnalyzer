@@ -269,7 +269,10 @@ void scripts() {
     SubjectData truncated;
     check(script({js.begin(), js.end() - 2}, "js", truncated) == Bytes{'a'} &&
           !truncated.binding_error.empty(), "Missing WSH terminator must retain evidence only");
+    check(decode_base64("YQ==") == Bytes{'a'} && decode_base64("YWI=") == Bytes{'a','b'} &&
+          decode_base64("YWJj") == Bytes{'a','b','c'}, "Base64 padding");
     expect("malformed", [&] { decode_base64("a==="); });
+    expect("malformed", [&] { decode_base64("a=b="); });
 }
 
 } // namespace
