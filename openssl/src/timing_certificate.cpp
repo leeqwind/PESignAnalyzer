@@ -150,7 +150,7 @@ void holder(Reader id, X509* tsa) {
             equal({bits.data + 1, bits.size - 1}, {hash, n}), "Timing certificate holder digest mismatch");
 }
 
-void validity(Reader span, const ASN1_GENERALIZEDTIME* generated) {
+bool valid_at_gen_time(Reader span, const ASN1_GENERALIZEDTIME* generated) {
     const auto read_time = [&]() {
         auto time = span.take(0x18);
         require(time.content.size == 15 && time.content.data[14] == 'Z');
@@ -168,9 +168,8 @@ void validity(Reader span, const ASN1_GENERALIZEDTIME* generated) {
     const int length = ASN1_STRING_length(generated);
     const bool fraction = length > 15 && std::any_of(raw + 15, raw + length - 1,
         [](unsigned char c) { return c != '0'; });
-    require(ASN1_TIME_compare(start.get(), end.get()) == -1 && after_start >= 0 &&
-            (before_end == -1 || (before_end == 0 && !fraction)),
-            "Timestamp outside timing certificate validity");
+    return ASN1_TIME_compare(start.get(), end.get()) == -1 && after_start >= 0 &&
+           (before_end == -1 || (before_end == 0 && !fraction));
 }
 
 // Only timing measurements are supported. This is NOT an attribute authority
@@ -208,7 +207,8 @@ struct Identity {
     Bytes serial;
 };
 
-Identity check_timing_certificate(const Buffer& der, X509* tsa, X509* issuer, TS_TST_INFO* info) {
+Identity check_timing_certificate(const Buffer& der, X509* tsa, X509* issuer, TS_TST_INFO* info,
+                                  std::vector<std::string>& failures) {
     auto certificate = Reader{{der.data(), der.size()}}.single();
     auto fields = certificate.enter();
     const auto ac_version = fields.integer();
@@ -220,15 +220,18 @@ Identity check_timing_certificate(const Buffer& der, X509* tsa, X509* issuer, TS
     const auto inner = fields.take(0x30).encoded;
     const auto serial = fields.integer();
     require(!(serial.data[0] & 0x80) && (serial.size > 1 || serial.data[0] != 0));
-    validity(fields.enter(), TS_TST_INFO_get_time(info));
+    if (!valid_at_gen_time(fields.enter(), TS_TST_INFO_get_time(info)))
+        failures.emplace_back("Timestamp outside timing certificate validity");
     timing_attributes(fields.single(), serial);
     const auto outer = certificate.take(0x30).encoded;
     const auto signature = certificate.take(3).content;
     certificate.finish();
-    require(equal(inner, outer) && algorithm(outer) == NID_sha256WithRSAEncryption &&
-            signature.size >= 257 && signature.size <= 1025 && signature.data[0] == 0 &&
+    require(equal(inner, outer) && signature.size > 1 && signature.data[0] == 0 &&
             std::any_of(signature.data + 1, signature.data + signature.size, [](unsigned char v) { return v != 0; }),
             "Malformed timing certificate signature fields");
+    // A well-formed but unsupported signature still permits an independent ESS digest check.
+    if (algorithm(outer) != NID_sha256WithRSAEncryption || signature.size < 257 || signature.size > 1025)
+        failures.emplace_back("Unsupported timing certificate signature (requires sha256WithRSAEncryption and 256-1024 bytes)");
     return {names.input, serial};
 }
 
@@ -239,12 +242,13 @@ const EVP_MD* reference_digest(Reader& id) {
 } // namespace
 
 bool resolve_timing_reference(Bytes token, TS_TST_INFO* info, X509* tsa, X509* issuer,
-                              Bytes signing_certificate_v2, Buffer& x509_references, std::string& failure) {
+                              Bytes signing_certificate_v2, Buffer& x509_references,
+                              std::vector<std::string>& failures) {
     if (!is_oid(TS_TST_INFO_get_policy_id(info), "1.3.6.1.4.1.601.10.3.1")) return false;
     try {
         const auto ac = timing_certificate(token);
         require(signing_certificate_v2.size <= max_signed_metadata, "Timing ESS metadata limit exceeded");
-        const auto identity = check_timing_certificate(ac, tsa, issuer, info);
+        const auto identity = check_timing_certificate(ac, tsa, issuer, info, failures);
         auto signing = Reader{signing_certificate_v2}.single();
         auto ids = signing.enter();
         Buffer retained;
@@ -271,7 +275,9 @@ bool resolve_timing_reference(Bytes token, TS_TST_INFO* info, X509* tsa, X509* i
             }
             matched = true;
         }
-        require(matched && !retained.empty(), "Timing certificate ESS digest mismatch");
+        if (!matched || retained.empty()) failures.emplace_back("Timing certificate ESS digest mismatch");
+        // Never remove a reference from OpenSSL's checks if any timing constraint failed.
+        if (!failures.empty()) return false;
         auto certs = asn1::wrap_sequence({retained.data(), retained.size()});
         if (signing.more()) {
             const auto policies = signing.take(0x30).encoded;
@@ -281,7 +287,7 @@ bool resolve_timing_reference(Bytes token, TS_TST_INFO* info, X509* tsa, X509* i
         x509_references = asn1::wrap_sequence({certs.data(), certs.size()});
         return true;
     } catch (const ParseError& error) {
-        failure = error.what();
+        failures.emplace_back(error.what());
         return false;
     }
 }

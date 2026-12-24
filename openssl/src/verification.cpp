@@ -358,7 +358,7 @@ struct TimingReference {
     Bytes token;
     TS_TST_INFO* info;
     bool resolved = false;
-    std::string failure;
+    std::vector<std::string> failures;
 };
 
 bool check_ess(CMS_SignerInfo* signer, const ChainResult& verified_chain, bool only_signer,
@@ -414,7 +414,7 @@ bool check_ess(CMS_SignerInfo* signer, const ChainResult& verified_chain, bool o
     std::vector<unsigned char> remaining;
     if (!resolve_timing_reference(timing->token, timing->info, sk_X509_value(candidates.get(), 0),
                                   sk_X509_value(candidates.get(), 1), attribute_bytes(v2),
-                                  remaining, timing->failure)) return false;
+                                  remaining, timing->failures)) return false;
     ERR_clear_error();
     const unsigned char* cursor = remaining.data();
     second.reset(d2i_ESS_SIGNING_CERT_V2(nullptr, &cursor, static_cast<long>(remaining.size())));
@@ -513,12 +513,17 @@ TimestampResult rfc3161(Bytes raw, Bytes original_signature, STACK_OF(X509)* add
     TimingReference timing{token_der, info.get(), false, {}};
     if (!check_ess(signer, chain, false, microsoft ? &timing : nullptr)) {
         const std::string openssl_error = errors();
-        const auto& error = timing.failure.empty() ? openssl_error : timing.failure;
+        if (timing.failures.empty()) timing.failures.push_back(openssl_error);
         if (enforce_all_ess) {
-            result.details.push_back("Strict RFC3161 ESS verification cannot validate additional certificate or attribute-certificate references: " + error);
+            for (const auto& error : timing.failures) {
+                result.details.push_back("Strict RFC3161 ESS verification cannot validate additional certificate "
+                                         "or attribute-certificate references: " + error);
+            }
             return result;
         }
-        result.details.push_back("Microsoft Authenticode compatibility: the first ESS certificate hash and issuerSerial are verified; additional ESS certificate or attribute-certificate references could not be validated and are ignored: " + error);
+        result.details.push_back("Microsoft Authenticode compatibility: the first ESS certificate hash and "
+                                 "issuerSerial are verified; additional ESS certificate or attribute-certificate "
+                                 "references could not be validated and are ignored: " + timing.failures.front());
     } else if (timing.resolved) {
         result.details.push_back("Verified signed ESSCertIDv2 timing attribute certificate reference, TSA holder, "
             "issuer name and validity at genTime. Timing metadata only. The attribute certificate issuer signature "

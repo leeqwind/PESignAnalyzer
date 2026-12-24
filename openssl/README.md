@@ -209,6 +209,9 @@ PESignAnalyzerOpenSSL --json --offline-roots roots.pem --revoked-certificates re
   SigningCertificateV2 中的计时属性证书引用。只从同一令牌的 CertificateSet 取证，
   还原隐式标签后按 SHA-256、SHA-384 或 SHA-512 核对完整 DER。检查持有者名称和
   TSA 证书指纹、签发者名称、可选 issuerSerial、计时属性及 genTime 有效期。
+  对结构可解析的计时属性证书，严格模式在 details 中分别报告 genTime 超出有效期、
+  签名算法或长度不受支持、ESS 摘要不匹配。任一项失败即拒绝该时间戳。
+  摘要始终按所附证书计算，不调整有效期或重试其他时区。
   首项和所有其余公钥证书引用仍须通过 OpenSSL 链匹配。严格模式拒绝缺失、
   重复、未知或不一致的引用。
 - 计时属性证书只作为 TSA 已签名摘要绑定的元数据。此检查不独立验证属性签发机构的签名，
@@ -335,6 +338,8 @@ The independent integrity and trust summaries may refer to different signers.
 attribute certificate is bound to the TSA by its signed ESSCertIDv2 digest.
 Its issuer signature is not independently verified. It conveys no authorization
 and never supplies trust anchors or public-key chain candidates.
+Strict mode reports validity, signature profile and ESS digest failures separately
+when the certificate can be parsed. Any of these failures rejects the timestamp.
 It supports embedded/catalog signatures, multiple/nested signers, image integrity,
 cryptographic signatures, RFC 3161/PKCS#9 timestamps, certificate chains, and
 cached/online CRL/OCSP. Native APIs supply Windows/macOS trust settings; OpenSSL

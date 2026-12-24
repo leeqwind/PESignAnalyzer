@@ -3,13 +3,37 @@
 #include "timing_fixtures.h"
 
 #include <functional>
+#include <initializer_list>
 #include <iostream>
+#include <optional>
 #include <utility>
 
 namespace {
 
 using namespace verification_fixture;
 constexpr std::time_t verification_time = 1800000000; // January 2027, independent of the host clock.
+
+Bytes signed_cab(const Fixtures& f, std::optional<TimingCase> timing = std::nullopt) {
+    Bytes cab(80, 0);
+    std::copy_n("MSCF", 4, cab.begin());
+    put32(cab, 8, 80);
+    put32(cab, 16, 60);
+    put16(cab, 30, 4);
+    put32(cab, 36, 20);
+    put32(cab, 40, 0x100000);
+    put32(cab, 44, 80);
+    Bytes stream(cab.begin(), cab.begin() + 4);
+    stream.insert(stream.end(), cab.begin() + 8, cab.begin() + 34);
+    stream.insert(stream.end(), cab.begin() + 56, cab.end());
+    const auto content = indirect_data(hash(stream), NID_sha256, "1.3.6.1.4.1.311.2.1.25");
+    auto p7 = signed_data(content);
+    signer(p7.get(), timing ? f.expired.get() : f.code.get(), f.signer_key.get(), content_bytes(content));
+    ssl_check(PKCS7_add_certificate(p7.get(), f.intermediate.get()) == 1, "issuer");
+    if (timing) attach_timing(p7.get(), f, *timing);
+    const auto signature = der(p7.get(), i2d_PKCS7);
+    put32(cab, 48, static_cast<std::uint32_t>(signature.size()));
+    return concat(cab, signature);
+}
 
 pesign::Options options(const Fixtures& fixtures) {
     pesign::Options result;
@@ -321,20 +345,7 @@ int run(int argc, Char** argv) {
                 require(pesign::analyze_bytes(bytes, options(fixtures)).status == "malformed", "WIM trailing data");
             }},
             {"CAB reserve area and content binding", [&] {
-                Bytes cab(80, 0);
-                std::copy_n("MSCF", 4, cab.begin());
-                put32(cab, 8, 80);
-                put32(cab, 16, 60);
-                put16(cab, 30, 4);
-                put32(cab, 36, 20);
-                put32(cab, 40, 0x100000);
-                put32(cab, 44, 80);
-                Bytes stream(cab.begin(), cab.begin() + 4);
-                stream.insert(stream.end(), cab.begin() + 8, cab.begin() + 34);
-                stream.insert(stream.end(), cab.begin() + 56, cab.end());
-                const auto signature = signed_digest(fixtures, hash(stream), "1.3.6.1.4.1.311.2.1.25");
-                put32(cab, 48, static_cast<std::uint32_t>(signature.size()));
-                auto bytes = concat(cab, signature);
+                auto bytes = signed_cab(fixtures);
                 valid(pesign::analyze_bytes(bytes, options(fixtures)), "CAB");
                 bytes[74] ^= 1;
                 const auto bad = pesign::analyze_bytes(bytes, options(fixtures));
@@ -631,6 +642,51 @@ int run(int argc, Char** argv) {
                     require(first(result).timestamp == "invalid" && first(result).overall == "invalid",
                             "accepted invalid timing reference case " + std::to_string(static_cast<int>(test)));
                 }
+            }},
+            {"Strict CAB timestamps report timing validity and ESS digest failures independently", [&] {
+                auto strict = options(fixtures);
+                strict.strict_timestamps = true;
+                const auto check = [&](TimingCase test, std::initializer_list<const char*> errors) {
+                    const auto bytes = signed_cab(fixtures, test);
+                    const auto result = pesign::analyze_bytes(bytes, strict);
+                    const auto& v = first(result);
+                    const std::string expected = errors.size() ? "invalid" : "valid";
+                    require(result.subject == "cab" && v.content_digest == "valid" && v.cms_signature == "valid" &&
+                            v.timestamp == expected && v.overall == expected && result.verification.overall == expected,
+                            "unexpected strict CAB verdict");
+                    require(v.details == result.verification.details, "CAB summary lost signer diagnostics");
+                    const auto count = [&](const char* text) {
+                        return std::count_if(v.details.begin(), v.details.end(), [&](const auto& line) {
+                            return line.find(text) != std::string::npos;
+                        });
+                    };
+                    for (const char* error : errors)
+                        require(count(error) == 1, std::string("expected one diagnostic for ") + error);
+                    require(static_cast<std::size_t>(count("Timestamp 0: Strict RFC3161 ESS")) == errors.size() &&
+                            !count("ignored"), "expected separate strict timestamp diagnostics");
+                    if (test == TimingCase::shifted_legacy) {
+                        const auto compatible = pesign::analyze_bytes(bytes, options(fixtures));
+                        valid(compatible, "CAB compatibility policy");
+                        const auto& warning = first(compatible);
+                        require(warning.timestamp == "valid" &&
+                                std::any_of(warning.details.begin(), warning.details.end(),
+                                    [](const auto& s) { return s.find("ignored") != std::string::npos; }),
+                                "CAB compatibility warning missing");
+                    }
+                };
+                const auto validity = "Timestamp outside timing certificate validity";
+                const auto digest = "Timing certificate ESS digest mismatch";
+                const auto signature = "Unsupported timing certificate signature";
+                check(TimingCase::valid, {});
+                check(TimingCase::not_yet_valid, {validity});
+                check(TimingCase::expired, {validity});
+                check(TimingCase::fractional_expiry, {validity});
+                check(TimingCase::changed, {digest});
+                check(TimingCase::sha1_signature, {signature});
+                check(TimingCase::short_signature, {signature});
+                check(TimingCase::malformed_bits, {"Malformed timing certificate signature fields"});
+                check(TimingCase::shifted_validity, {validity, digest});
+                check(TimingCase::shifted_legacy, {validity, digest, signature});
             }},
             {"Microsoft additional ESS references distinguish compatibility and strict policy", [&] {
                 auto ms = fixtures.signature(fixtures.expired.get());

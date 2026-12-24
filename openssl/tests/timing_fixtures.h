@@ -6,7 +6,8 @@ namespace verification_fixture {
 
 enum class TimingCase {
     valid, mixed, sha384, weak_id, missing, duplicate, changed, wrong_holder, wrong_name, wrong_issuer, wrong_serial,
-    wrong_reference_issuer, expired, not_yet_valid, unknown_attribute, unknown_policy, wrong_path,
+    wrong_reference_issuer, expired, not_yet_valid, shifted_validity, sha1_signature, short_signature, shifted_legacy,
+    unknown_attribute, unknown_policy, wrong_path,
     wrong_first, wrong_imprint, standard, wrong_tag, fractional_expiry, malformed_bits
 };
 
@@ -40,7 +41,7 @@ inline Bytes add_timing_certificate(const Bytes& cms, const Bytes& choice) {
     return tlv(0x30, concat(type, tlv(0xa0, tlv(0x30, join({header, updated, inner})))));
 }
 
-inline Bytes timing_sample(const Fixtures& f, TimingCase test) {
+inline void attach_timing(PKCS7* p7, const Fixtures& f, TimingCase test) {
     const auto name = [](X509_NAME* dn) { return tlv(0xa4, der(dn, i2d_X509_NAME)); };
     const auto holder_name = name(X509_get_subject_name(test == TimingCase::wrong_name ? f.code.get() : f.tsa.get()));
     const auto issuer_name = name(X509_get_subject_name(test == TimingCase::wrong_issuer ? f.root.get() : f.intermediate.get()));
@@ -49,7 +50,9 @@ inline Bytes timing_sample(const Fixtures& f, TimingCase test) {
     const auto digest_info = tlv(0xa2, join({{10,1,1}, tlv(0x30, oid("1.3.14.3.2.26")),
                                             tlv(3, concat({0}, holder_hash))}));
     const auto holder = tlv(0x30, concat(tlv(0xa1, holder_name), digest_info));
-    const auto alg = tlv(0x30, concat(oid("1.2.840.113549.1.1.11"), {5,0}));
+    const bool sha1 = test == TimingCase::sha1_signature || test == TimingCase::shifted_legacy;
+    const bool shifted = test == TimingCase::shifted_validity || test == TimingCase::shifted_legacy;
+    const auto alg = tlv(0x30, concat(oid(sha1 ? "1.2.840.113549.1.1.5" : "1.2.840.113549.1.1.11"), {5,0}));
     const auto when = [](std::string s) { return tlv(0x18, Bytes(s.begin(), s.end())); };
     const auto start = when(test == TimingCase::not_yet_valid ? "20260102040000Z" : "20260102000000Z");
     const auto end = when(test == TimingCase::expired ? "20260102010000Z" :
@@ -61,8 +64,11 @@ inline Bytes timing_sample(const Fixtures& f, TimingCase test) {
     const auto clock = tlv(0x30, oid("1.3.6.1.4.1.601.10.3.2"));
     const auto policy = tlv(0x30, concat(oid("1.3.6.1.4.1.601.10.4.2"),
         tlv(0x31, tlv(0x30, join({clock, tlv(0xa0, pair), tlv(0xa1, pair)})))));
-    const auto info = tlv(0x30, join({{2,1,1}, holder, tlv(0xa0, tlv(0x30, issuer_name)), alg, serial,
-                                      tlv(0x30, concat(start, end)), tlv(0x30, concat(metric, policy))}));
+    const auto make_info = [&](const Bytes& from, const Bytes& to) {
+        return tlv(0x30, join({{2,1,1}, holder, tlv(0xa0, tlv(0x30, issuer_name)), alg, serial,
+                               tlv(0x30, concat(from, to)), tlv(0x30, concat(metric, policy))}));
+    };
+    const auto info = make_info(start, end);
     auto ctx = own<EVP_MD_CTX, EVP_MD_CTX_free>(EVP_MD_CTX_new(), "timing fixture signing context");
     ssl_check(EVP_DigestSignInit(ctx.get(), nullptr, EVP_sha256(), nullptr, f.intermediate_key.get()) == 1,
               "timing fixture signing key");
@@ -70,10 +76,14 @@ inline Bytes timing_sample(const Fixtures& f, TimingCase test) {
     ssl_check(EVP_DigestSign(ctx.get(), nullptr, &length, info.data(), info.size()) == 1, "timing signature size");
     Bytes signature(length);
     ssl_check(EVP_DigestSign(ctx.get(), signature.data(), &length, info.data(), info.size()) == 1, "timing signature");
+    // Model the unsupported signature fields without generating a weak signing key.
+    if (test == TimingCase::short_signature || test == TimingCase::shifted_legacy) signature.resize(128);
     if (test == TimingCase::malformed_bits) signature.clear();
-    auto ac = tlv(0x30, join({info, alg, tlv(3, concat({0}, signature))}));
-    auto choice = ac;
-    choice.front() = 0xa1;
+    const auto bits = tlv(3, concat({0}, signature));
+    const auto ac = tlv(0x30, join({info, alg, bits}));
+    // Shift only the attached validity period. The signed ESS digest still binds the original DER.
+    const auto attached = shifted ? make_info(when("20260102080000Z"), when("20260103080000Z")) : info;
+    auto choice = tlv(0xa1, join({attached, alg, bits}));
     if (test == TimingCase::changed) choice.back() ^= 1;
     auto reference = tlv(4, hash(test == TimingCase::wrong_tag ? choice : ac));
     if (test == TimingCase::sha384 || test == TimingCase::weak_id) {
@@ -81,14 +91,13 @@ inline Bytes timing_sample(const Fixtures& f, TimingCase test) {
         const auto alg_id = tlv(0x30, der(OBJ_nid2obj(EVP_MD_get_type(md)), i2d_ASN1_OBJECT));
         reference = concat(alg_id, tlv(4, hash(ac, md)));
     }
-    if (test != TimingCase::valid) {
+    if (test != TimingCase::valid && !shifted) {
         auto ref_name = test == TimingCase::wrong_reference_issuer ? holder_name : issuer_name;
         auto ref_serial = test == TimingCase::wrong_serial ? Bytes{2,1,8} : serial;
         reference = concat(reference, tlv(0x30, concat(tlv(0x30, ref_name), ref_serial)));
     }
     auto ids = tlv(0x30, reference);
     if (test == TimingCase::duplicate) ids = concat(ids, ids);
-    auto p7 = f.signature(f.expired.get());
     auto* primary = sk_PKCS7_SIGNER_INFO_value(p7->d.sign->signer_info, 0);
     auto value = signature_bytes(primary);
     if (test == TimingCase::wrong_imprint) value.front() ^= 1;
@@ -99,6 +108,11 @@ inline Bytes timing_sample(const Fixtures& f, TimingCase test) {
         false, ids, test == TimingCase::unknown_policy ? "1.2.3.4.5" : "1.3.6.1.4.1.601.10.3.1");
     if (test != TimingCase::missing) token = add_timing_certificate(token, choice);
     unsigned_attribute(primary, test == TimingCase::standard ? "1.2.840.113549.1.9.16.2.14" : timestamp_oid, token);
+}
+
+inline Bytes timing_sample(const Fixtures& f, TimingCase test) {
+    auto p7 = f.signature(f.expired.get());
+    attach_timing(p7.get(), f, test);
     return attach(image(), p7.get());
 }
 
