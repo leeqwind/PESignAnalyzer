@@ -186,14 +186,15 @@ void sign_attribute_digest(PKCS7_SIGNER_INFO* info, EVP_PKEY* key, const EVP_MD*
               "sign attribute hash");
 }
 void attach_counter(PKCS7* p7, const Fixtures& fixtures, bool mismatch = false, X509* tsa = nullptr,
-                     const char* content_type = nullptr, const EVP_MD* legacy_md = nullptr, bool corrupt = false) {
+                     const char* content_type = nullptr, const EVP_MD* legacy_md = nullptr, bool corrupt = false,
+                     const EVP_MD* standard_md = EVP_sha256()) {
     auto* primary = sk_PKCS7_SIGNER_INFO_value(p7->d.sign->signer_info, 0);
     auto value = signature_bytes(primary);
     if (mismatch) value.front() ^= 1;
     auto temporary = signed_data({0x30, 0x00});
     X509* certificate = tsa ? tsa : fixtures.tsa.get();
     auto* counter = signer(temporary.get(), certificate, fixtures.tsa_key.get(), value, content_type,
-                           "260102030405Z", legacy_md ? legacy_md : EVP_sha256());
+                           "260102030405Z", legacy_md ? legacy_md : standard_md);
     if (legacy_md) sign_attribute_digest(counter, fixtures.tsa_key.get(), legacy_md);
     if (corrupt) counter->enc_digest->data[0] ^= 1;
     unsigned_attribute(primary, "1.2.840.113549.1.9.6", der(counter, i2d_PKCS7_SIGNER_INFO));
@@ -337,6 +338,24 @@ int run(int argc, Char** argv) {
                     }), "missing identity of untrusted signer or missing issuer");
                 }
             }},
+            {"A SignedData verdict covers all SignerInfos in either order", [&] {
+                for (const auto* name : {"Short", "A longer self-signed certificate than the trusted issuer"}) {
+                    auto self = certificate(fixtures.signer_key.get(), 77, name, nullptr, nullptr, "codeSigning");
+                    auto p7 = fixtures.signature();
+                    const auto content = indirect_data(image_hash(image()));
+                    signer(p7.get(), self.get(), fixtures.signer_key.get(), content_bytes(content));
+                    const auto result = pesign::analyze_bytes(attach(image(), p7.get()), options(fixtures));
+                    const auto& sig = result.signatures.at(0);
+                    require(sig.signers.size() == 2 && sig.status == "valid" &&
+                            sig.verification.overall == "invalid" && result.verification.overall == "invalid",
+                            "a valid SignerInfo masked an untrusted signer in the same SignedData");
+                    const auto& issue = result.issues.at(0);
+                    require(issue.signature_index == 0 && issue.signer_index >= 0 && issue.signer_index < 2 &&
+                            sig.signers.at(issue.signer_index).verification.certificate_chain == "untrusted" &&
+                            sig.signers.at(1 - issue.signer_index).verification.overall == "valid" &&
+                            issue.reason.find(name) != std::string::npos, "untrusted signer not identified");
+                }
+            }},
             {"nonzero PKCS7 tail inside WIN_CERTIFICATE is not alignment padding", [&] {
                 auto p7 = fixtures.signature();
                 auto bytes = attach(image(), p7.get());
@@ -353,6 +372,37 @@ int run(int argc, Char** argv) {
                 require(result.status == "malformed" && result.verification.overall == "invalid" &&
                         result.errors.at(0).find("nonzero byte at payload offset " + std::to_string(length - 9))
                             != std::string::npos, "nonzero PKCS7 tail accepted or not located");
+                const auto meta = pesign::analyze_bytes(bytes);
+                require(meta.status == "malformed" && meta.signatures.size() == 1 &&
+                        meta.signatures.at(0).signers.at(0).common_name == "Offline code signer" &&
+                        meta.verification.overall == "not_performed" &&
+                        meta.errors.at(0).find("file offset " + std::to_string(record + length - 1)) != std::string::npos,
+                        "bounded malformed record lost its metadata or file offset");
+                for (bool strict : {false, true}) {
+                    opts.strict_timestamps = strict;
+                    const auto check = pesign::analyze_bytes(bytes, opts);
+                    const auto& sig = check.signatures.at(0);
+                    require(check.status == "malformed" && check.verification.overall == "invalid" &&
+                            check.trust == "not_checked" && sig.status == "malformed" &&
+                            sig.signers.at(0).verification.overall == "invalid" &&
+                            sig.signers.at(0).verification.cms_signature == "not_checked" &&
+                            check.issues.at(0).reason.find("0x01") != std::string::npos,
+                            "malformed wrapper was treated as a verified signature");
+                }
+                auto mixed = bytes;
+                const auto second = attach(image(), p7.get());
+                mixed.insert(mixed.end(), second.begin() + record, second.end());
+                put32(mixed, security(false) + 4, static_cast<std::uint32_t>(mixed.size() - record));
+                const auto both = pesign::analyze_bytes(mixed, opts);
+                require(both.signatures.size() == 2 && both.signatures[0].verification.overall == "invalid" &&
+                        both.signatures[1].verification.overall == "valid" && both.status == "malformed" &&
+                        both.verification.overall == "invalid", "another record masked nonzero padding");
+                bytes.resize(record + ((length + 14) & ~std::size_t{7}), 0);
+                put32(bytes, record, static_cast<std::uint32_t>(length + 7));
+                put32(bytes, security(false) + 4, static_cast<std::uint32_t>(bytes.size() - record));
+                const auto oversized = pesign::analyze_bytes(bytes, opts);
+                require(oversized.signatures.empty() && oversized.verification.overall == "invalid",
+                        "oversized trailing data was parsed as bounded PE padding");
             }},
             {"signer identity, isolated roots and local fingerprint revocation", [&] {
                 auto opts = options(fixtures);
@@ -1025,6 +1075,42 @@ int run(int argc, Char** argv) {
                 sign_attribute_digest(primary, fixtures.signer_key.get(), EVP_sha1());
                 const auto result = pesign::analyze_bytes(attach(image(), main.get()), opts);
                 require(first(result).signature_value == "invalid", "legacy encoding accepted on primary signer");
+            }},
+            {"PKCS9 MD5 cannot provide historical time with either signature encoding", [&] {
+                for (bool strict : {false, true}) {
+                    auto opts = options(fixtures);
+                    opts.strict_timestamps = strict;
+                    for (bool legacy : {false, true}) {
+                        auto p7 = fixtures.signature(fixtures.expired.get());
+                        attach_counter(p7.get(), fixtures, false, nullptr, legacy ? "1.2.840.113549.1.7.1" : nullptr,
+                                       legacy ? EVP_md5() : nullptr, false, EVP_md5());
+                        const auto result = pesign::analyze_bytes(attach(image(), p7.get()), opts);
+                        const auto& v = first(result);
+                        require(v.timestamp == "invalid" && v.error_code == X509_V_ERR_CERT_HAS_EXPIRED &&
+                                v.verification_time != "2026-01-02T03:04:05Z" && v.overall == "invalid",
+                                "MD5 supplied a trusted signing time");
+                        require(std::any_of(v.details.begin(), v.details.end(), [](const auto& line) {
+                            return line.find("MD5") != std::string::npos &&
+                                   line.find("2026-01-02T03:04:05Z") != std::string::npos;
+                        }), "untrusted MD5 signingTime not distinguished from the verification time");
+                        require(std::any_of(result.issues.begin(), result.issues.end(), [](const auto& issue) {
+                            return issue.code == "timestamp_invalid" && issue.signature_index == 0 &&
+                                   issue.signer_index == 0;
+                        }), "missing timestamp issue alongside certificate expiry");
+
+                        auto mismatched = fixtures.signature();
+                        attach_counter(mismatched.get(), fixtures, true, nullptr,
+                                       legacy ? "1.2.840.113549.1.7.1" : nullptr,
+                                       legacy ? EVP_md5() : nullptr, false, EVP_md5());
+                        const auto bad = pesign::analyze_bytes(attach(image(), mismatched.get()), opts);
+                        const auto& rejected = first(bad);
+                        require(rejected.timestamp == "invalid" && rejected.certificate_chain == "trusted" &&
+                                rejected.overall == "invalid" &&
+                                std::none_of(rejected.details.begin(), rejected.details.end(), [](const auto& line) {
+                                    return line.find("matches the parent signature") != std::string::npos;
+                                }), "a mismatched MD5 countersignature was reported as bound");
+                    }
+                }
             }},
             {"Authenticode noncritical sole timestamp EKU compatibility", [&] {
                 auto noncritical = own<X509, X509_free>(X509_dup(fixtures.tsa.get()), "duplicate noncritical TSA");

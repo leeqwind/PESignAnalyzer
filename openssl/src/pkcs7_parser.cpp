@@ -462,7 +462,8 @@ bool attribute_bytes(const ASN1_TYPE* value, Bytes& bytes) {
 }
 
 Handle<PKCS7, PKCS7_free> decode_pkcs7(Bytes bytes, bool nested, Analysis& result,
-                                     const std::string& context) {
+                                     const std::string& context, const CertificateRecord* record,
+                                     std::string& malformed_padding) {
     Handle<PKCS7, PKCS7_free> output(nullptr, PKCS7_free);
     if (!bytes.data || !bytes.size || bytes.size > max_pkcs7_size || bytes.size > LONG_MAX) {
         error(result, context, "empty or oversized PKCS#7 payload (limit 64 MiB)");
@@ -479,11 +480,20 @@ Handle<PKCS7, PKCS7_free> decode_pkcs7(Bytes bytes, bool nested, Analysis& resul
     const auto* end = bytes.data + bytes.size;
     const auto* nonzero = std::find_if(cursor, end, [](unsigned char byte) { return byte != 0; });
     if (padding > (nested ? 0u : 7u) || nonzero != end) {
-        const auto reason = nonzero != end ?
+        auto reason = nonzero != end ?
             "nonzero byte at payload offset " + std::to_string(nonzero - bytes.data) :
             "excess zero bytes (" + std::to_string(padding) + ")";
+        // Retain declarations only for a bounded, top-level PE record. Never
+        // change the bytes or length given to the independent verifier.
+        if (record && nonzero != end && padding <= 7) {
+            reason += " (0x" + hex_bytes({*nonzero}) + ", file offset " +
+                std::to_string(record->offset + 8 + (nonzero - bytes.data)) + ")";
+            malformed_padding = context + ": invalid padding after PKCS#7 encoding: " + reason;
+            result.status = "malformed";
+        } else {
+            output.reset();
+        }
         error(result, context, "invalid padding after PKCS#7 encoding: " + reason);
-        output.reset();
     }
     if (output && (!PKCS7_type_is_signed(output.get()) || !output->d.sign)) {
         error(result, context, "PKCS#7 content is not SignedData");
@@ -762,7 +772,10 @@ void parse_signature(Bytes bytes, std::size_t record, int parent, int parent_sig
         return;
     }
     budget.remaining_input -= bytes.size;
-    auto p7 = decode_pkcs7(bytes, parent >= 0, result, context);
+    const auto* pe_record = parent < 0 && result.subject == "pe" && record < result.certificate_records.size()
+        ? &result.certificate_records[record] : nullptr;
+    std::string malformed_padding;
+    auto p7 = decode_pkcs7(bytes, parent >= 0, result, context, pe_record, malformed_padding);
     if (!p7) {
         Issue issue;
         issue.code = "signature_malformed";
@@ -829,6 +842,17 @@ void parse_signature(Bytes bytes, std::size_t record, int parent, int parent_sig
         signature.signers.push_back(std::move(output));
     }
     const int signature_index = static_cast<int>(result.signatures.size());
+    if (!malformed_padding.empty()) {
+        Issue issue;
+        issue.code = "signature_malformed";
+        issue.status = "malformed";
+        issue.signature_index = signature_index;
+        issue.reason = std::move(malformed_padding);
+        result.issues.push_back(std::move(issue));
+        signature.status = "malformed";
+        result.signatures.push_back(std::move(signature));
+        return; // Do not follow nested signatures in a malformed wrapper.
+    }
     result.signatures.push_back(std::move(signature));
     for (const auto& child : nested) {
         parse_signature(child.bytes, record, signature_index, child.signer_index, depth + 1, result, budget,

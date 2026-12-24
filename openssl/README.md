@@ -218,7 +218,9 @@ PESignAnalyzerOpenSSL --json --offline-roots roots.pem --revoked-certificates re
 - 对旧版 Windows PKCS#9 副署，只有具备 signingTime、contentType=data 和正确
   messageDigest 的三个签名属性，才检查 `CRYPT_NOHASHOID` 编码。要求 rsaEncryption、
   至少 2048 位密钥、完整 PKCS#1 v1.5 填充和签名属性集摘要。仅 SHA-1 兼容路径
-  可继续验证 TSA 用途和信任链。MD5 的这种编码只报告核对结果，不用于建立可信时间。
+  可继续验证 TSA 用途和信任链。PKCS#9 副署使用 MD5 时，无论是标准 DigestInfo
+  还是 CRYPT_NOHASHOID 编码，都不能建立可信时间。父签名绑定和副署值通过后，
+  details 会注明未采信的 signingTime。无其他可信时间戳时仍在验证时刻检查签名证书。
   此兼容处理不适用于主签名、RFC 3161 或 RSA-PSS。
 - Microsoft Authenticode 时间戳 OID 默认使用原 Windows 兼容语义：ESS 第一项必须
   绑定实际 TSA 签名证书，额外 ESS 证书/属性证书引用不强制决定信任。
@@ -266,15 +268,22 @@ JSON schemaVersion 为 2，parseStatus 为 ok、partial 或 error。
 顶层 verification 是汇总字符串；verificationResult 包含 contentDigest、
 cmsSignature、certificateChain、timestamp、revocation、overall、errorCode、
 verificationTime、实际 chain 及 details。
-每个 signature/signer 都有独立结果。从 0.4.0 起，顶层 `verification` 与
+每个 signature/signer 都有独立结果。`signatures[].verification.overall` 汇总该
+SignedData 下的全部 SignerInfo，其他验证字段描述其中的首个签名者。
+从 0.4.0 起，顶层 `verification` 与
 `verificationResult.overall` 要求结构完整且所有签名、所有签名者均通过。
 其余顶层 verificationResult 字段仍表示首个签名的首个签名者。
 任一无效签名都导致验签失败，其他项均通过而吊销状态未知时返回 indeterminate。
 同一文件的其他签名通过时，仍需检查每个签名者的 `verification.details` 和
 `issues` 中的签名及签名者索引。链不完整时报告缺失的签发者，自签叶证书未获信任时
-报告对应主体。Windows 默认选中的签名通过并不保证其余签名也通过。
+报告对应主体。这些身份信息也会写入对应的链错误及结构化问题。
+时间戳验证失败时另列 `timestamp_invalid`，可与签名证书过期同时出现。
+Windows 默认选中的签名通过并不保证其余签名也通过。
 外层 PKCS#7 后最多允许 7 个零字节，嵌套签名不接受尾随字节。非零尾部按 PKCS#7
 载荷起点报告首个异常字节的偏移，与 WIN_CERTIFICATE 记录外的对齐填充分开检查。
+若 PE 记录中的外层 PKCS#7 可以完整解码，且尾部不超过 7 字节但包含非零值，
+保留外层证书和签名者声明，报告异常字节及文件偏移。该记录标为 malformed，
+不继续处理嵌套签名，不用截短的载荷验签。即使其他记录通过，文件验证仍失败。
 未验证时 verification 为 not_performed，退出 0 仅表示解析成功。
 
 | 字段 | 解释 |
@@ -378,7 +387,10 @@ Strict mode reports validity, signature profile and ESS digest failures separate
 when the certificate can be parsed. Any of these failures rejects the timestamp.
 ESS v1 timing attribute comparisons are diagnostic only. Legacy Windows
 CRYPT_NOHASHOID encoding is checked only for PKCS#9 countersignatures with
-bound signed attributes. The MD5 variant cannot establish a trusted time.
+bound signed attributes. Neither PKCS#9 MD5 encoding establishes a trusted time.
+Each SignedData verdict covers all its SignerInfos. A bounded nonzero tail in a
+PE certificate record preserves outer metadata for diagnostics only. The record
+is malformed and the file fails verification even when another record passes.
 Enhanced MSI content includes the verified metadata hash stream in sorted order.
 Legacy Microsoft v1 catalog tags must match both the PE indirect digest in the
 same entry and the computed file digest.

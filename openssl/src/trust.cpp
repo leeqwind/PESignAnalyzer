@@ -1424,12 +1424,14 @@ ChainResult verify_chain(X509* signer, STACK_OF(X509)* untrusted,
         }
     }
     if (!trusted) {
+        // The last diagnostic is also used by the indexed certificate chain issue.
+        std::string reason = X509_verify_cert_error_string(result.error_code);
         if (!result.chain.empty() && (result.error_code == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY ||
                                      result.error_code == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT))
-            detail(result.details, "Missing issuer for this signature chain: " + result.chain.back().issuer);
+            reason += ". Missing issuer for this signature chain: " + result.chain.back().issuer;
         if (!result.chain.empty() && result.error_code == X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT)
-            detail(result.details, "Self-signed leaf is not a trusted anchor: " + result.chain.front().subject);
-        detail(result.details, X509_verify_cert_error_string(result.error_code));
+            reason += ". Self-signed leaf is not a trusted anchor: " + result.chain.front().subject;
+        detail(result.details, reason);
         ERR_clear_error();
         return result;
     }

@@ -333,13 +333,8 @@ bool verify_signer(PKCS7_SIGNER_INFO* signer, X509* certificate, Bytes content,
     }
     ERR_clear_error();
     verification.signature_value = valid ? "valid" : "invalid";
-    if (check == SignatureCheck::windows_counter) {
+    if (check == SignatureCheck::windows_counter)
         detail(verification, "Verified Windows PKCS9 CRYPT_NOHASHOID countersignature over signed attributes");
-        if (EVP_MD_get_type(md) == NID_md5) {
-            detail(verification, "MD5 CRYPT_NOHASHOID countersignatures cannot establish a trusted signing time");
-            return false;
-        }
-    }
     return valid && verification.signed_content == "valid";
 }
 
@@ -600,6 +595,15 @@ TimestampResult legacy(Bytes raw, Bytes original_signature, STACK_OF(X509)* bag,
         result.details = std::move(verification.details);
         return result;
     }
+    // A valid binding and signature do not make MD5 suitable for timestamping.
+    // Apply the same policy to DigestInfo and Windows CRYPT_NOHASHOID signatures.
+    if (EVP_MD_get_type(digest_algorithm(signer->digest_alg)) == NID_md5) {
+        result.details = std::move(verification.details);
+        result.details.push_back("PKCS9 MD5 countersignature matches the parent signature and signed attributes. "
+                                 "Claimed signingTime " + format_time(*result.time) + " cannot establish a trusted signing time");
+        result.time.reset();
+        return result;
+    }
     const ChainResult chain = verify_chain(certificate, bag, options, result.time, true, crls, false);
     result.revocation = chain.revocation;
     result.details = std::move(verification.details);
@@ -823,7 +827,7 @@ void verify_pkcs7(const std::uint8_t* data, std::size_t size, std::size_t certif
     for (std::size_t i = 0; i < result.signatures.size(); ++i) {
         Signature& signature = result.signatures[i];
         if (signature.certificate_record == certificate_record && signature.parent_signature == -1 &&
-            signature.verification.overall == "not_performed") {
+            signature.status != "malformed" && signature.verification.overall == "not_performed") {
             verify_decoded(p7.get(), i, pe, options, result, catalog, 0);
             break;
         }

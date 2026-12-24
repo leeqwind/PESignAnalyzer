@@ -38,6 +38,14 @@ void summarize(Analysis& result, bool verify) {
     bool indeterminate = false;
     for (std::size_t i = 0; i < result.signatures.size(); ++i) {
         auto& signature = result.signatures[i];
+        if (signature.status == "malformed") {
+            // The parser retained metadata but rejected the enclosing record.
+            // Do not attribute a CMS or trust failure to unchecked signers.
+            signature.verification.overall = "invalid";
+            for (auto& signer : signature.signers) signer.verification.overall = "invalid";
+            invalid = true;
+            continue;
+        }
         const auto issue = [&](const std::string& code, const std::string& status,
                                int signer = -1, const std::string& reason = {}) {
             Issue entry;
@@ -52,9 +60,9 @@ void summarize(Analysis& result, bool verify) {
         if (image == "invalid") issue("image_digest_mismatch", image);
         else if (image != "valid") issue("signature_verification_incomplete", image);
         bool intact = false;
+        bool signer_invalid = signature.signers.empty(), signer_indeterminate = false;
         if (signature.signers.empty()) {
             issue("signature_malformed", "malformed");
-            invalid = true;
         }
         for (std::size_t j = 0; j < signature.signers.size(); ++j) {
             const int index = static_cast<int>(j);
@@ -69,10 +77,18 @@ void summarize(Analysis& result, bool verify) {
                 issue("certificate_chain_not_checked", v.certificate_chain, index, v.certificate_chain_error);
             }
             if (v.revocation == "revoked") issue("certificate_revoked", v.revocation, index);
+            if (v.timestamp == "invalid" || v.timestamp == "untrusted")
+                issue("timestamp_invalid", v.timestamp, index);
             intact |= v.content_digest == "valid" && v.signed_content == "valid" && v.signature_value == "valid";
-            if (v.overall == "indeterminate") indeterminate = true;
-            else if (v.overall != "valid") invalid = true;
+            if (v.overall == "indeterminate") signer_indeterminate = true;
+            else if (v.overall != "valid") signer_invalid = true;
         }
+        // Keep the first signer's individual fields, but never report a
+        // SignedData object as verified if a different SignerInfo failed.
+        signature.verification.overall = signer_invalid ? "invalid" :
+            signer_indeterminate ? "indeterminate" : "valid";
+        invalid |= signer_invalid;
+        indeterminate |= signer_indeterminate;
         signature.status = intact ? "valid" : signature.signers.empty() ? "malformed" :
             image == "error" ? "malformed" : image == "unsupported" ? "unsupported" : "invalid";
         any_valid |= intact;
