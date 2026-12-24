@@ -67,6 +67,31 @@ void complete_metadata_chain(const pesign::Signer& signer, const Fixtures& fixtu
     require(root.crl_distribution_points == std::vector<std::string>{"http://127.0.0.1:1/offline.crl"},
             std::string(context) + ": root CRL metadata missing");
 }
+#ifdef PESIGN_EXTENDED_FORMATS
+std::string base64(const Bytes& bytes) {
+    std::string text(4 * ((bytes.size() + 2) / 3) + 1, '\0');
+    const auto length = EVP_EncodeBlock(reinterpret_cast<unsigned char*>(&text[0]), bytes.data(),
+                                        static_cast<int>(bytes.size()));
+    text.resize(static_cast<std::size_t>(length));
+    return text;
+}
+Bytes utf16(const std::string& ascii) {
+    Bytes bytes;
+    for (char c : ascii) {
+        bytes.push_back(static_cast<std::uint8_t>(c));
+        bytes.push_back(0);
+    }
+    return bytes;
+}
+Bytes signed_digest(const Fixtures& fixtures, const Bytes& digest, const char* subject_oid) {
+    const auto content = indirect_data(digest, NID_sha256, subject_oid);
+    auto p7 = signed_data(content);
+    signer(p7.get(), fixtures.code.get(), fixtures.signer_key.get(), content_bytes(content));
+    ssl_check(PKCS7_add_certificate(p7.get(), fixtures.intermediate.get()) == 1, "issuer");
+    return der(p7.get(), i2d_PKCS7);
+}
+#endif
+
 Bytes ctl(const Bytes& digest, bool include_attributes = true) {
     const auto usage = tlv(0x30, oid("1.3.6.1.4.1.311.12.1.1"));
     const auto time = tlv(0x17, Bytes{'2','6','0','1','0','2','0','3','0','4','0','5','Z'});
@@ -184,6 +209,197 @@ int run(int argc, Char** argv) {
         require(argc == 1, "unsupported verification test arguments");
         Fixtures fixtures;
         const std::vector<std::pair<const char*, std::function<void()>>> tests{
+            {"overlap retains independent evidence but never a strict fingerprint or verdict", [&] {
+                auto pe = image();
+                put16(pe, 0x86, 2);
+                constexpr std::size_t second = 0x98 + 224 + 40;
+                put32(pe, second + 16, 0x80);
+                put32(pe, second + 20, 0x280);
+                const auto content = indirect_data(image_hash(pe));
+                auto p7 = signed_data(content);
+                signer(p7.get(), fixtures.code.get(), fixtures.signer_key.get(), content_bytes(content));
+                ssl_check(PKCS7_add_certificate(p7.get(), fixtures.intermediate.get()) == 1, "issuer");
+                auto bytes = attach(pe, p7.get());
+                const auto result = pesign::analyze_bytes(bytes, options(fixtures));
+                require(result.status == "malformed" && result.trust == "trusted" &&
+                        result.authentihash_sha256.empty() && result.verification.overall == "invalid",
+                        "overlap promoted to trusted file");
+                const auto& issue = result.issues.at(0);
+                require(issue.code == "pe_section_raw_overlap" && issue.first_section_index == 0 &&
+                        issue.second_section_index == 1 && issue.overlap_start == 0x280 && issue.overlap_end == 0x300,
+                        "overlap range");
+                const auto& sig = result.signatures.at(0);
+                require(sig.status == "valid" && sig.verification.overall == "valid" &&
+                        sig.computed_digest == sig.embedded_digest, "lost overlap signer evidence");
+                bool refused = false;
+                try { pesign::authenticode_digest(bytes, "2.16.840.1.101.3.4.2.1"); }
+                catch (const pesign::ParseError&) { refused = true; }
+                require(refused, "strict digest accepted overlapping image");
+                bytes[0x290] ^= 1;
+                const auto bad = pesign::analyze_bytes(bytes, options(fixtures));
+                require(bad.signatures.at(0).verification.content_digest == "invalid" &&
+                        bad.issues.at(1).code == "image_digest_mismatch", "missing secondary issue");
+            }},
+            {"stop at damaged certificate record and keep earlier signatures", [&] {
+                auto message = fixtures.signature();
+                auto bytes = attach(image(), message.get());
+                bytes.resize(bytes.size() + 8);
+                put32(bytes, security(false) + 4, static_cast<std::uint32_t>(bytes.size() - 0x400));
+                const auto result = pesign::analyze_bytes(bytes, options(fixtures));
+                require(result.status == "malformed" && result.signatures.at(0).status == "valid" &&
+                        result.issues.at(0).code == "pe_certificate_table_malformed" &&
+                        result.verification.overall == "invalid", "partial table wrongly trusted or discarded");
+            }},
+            {"mixed nested results do not inherit a valid primary verdict", [&] {
+                auto outer = fixtures.signature();
+                auto child = fixtures.signature();
+                sk_PKCS7_SIGNER_INFO_value(child->d.sign->signer_info, 0)->enc_digest->data[0] ^= 1;
+                unsigned_attribute(sk_PKCS7_SIGNER_INFO_value(outer->d.sign->signer_info, 0),
+                    "1.3.6.1.4.1.311.2.4.1", der(child.get(), i2d_PKCS7));
+                const auto result = pesign::analyze_bytes(attach(image(), outer.get()), options(fixtures));
+                require(first(result).overall == "valid" && result.status == "valid" && result.trust == "trusted" &&
+                        result.verification.overall == "invalid", "nested signer ignored by file verdict");
+                const auto& issue = result.issues.at(0);
+                require(issue.code == "signature_value_failure" && issue.signature_index == 1 &&
+                        issue.signer_index == 0, "missing nested signer index");
+            }},
+            {"signer identity, isolated roots and local fingerprint revocation", [&] {
+                auto opts = options(fixtures);
+                opts.verify = false;
+                opts.offline_roots = opts.ca_file;
+                opts.ca_file.clear();
+                auto message = fixtures.signature();
+                auto bytes = attach(image(), message.get());
+                const auto result = pesign::analyze_bytes(bytes, opts);
+                valid(result, "isolated root");
+                const auto& leaf = result.signatures.at(0).signers.at(0);
+                require(leaf.common_name == "Offline code signer" && leaf.issuer_common_name == "Offline test intermediate" &&
+                    leaf.certificate_sha1 == thumbprint(fixtures.code.get(), EVP_sha1()) &&
+                    leaf.certificate_sha256 == thumbprint(fixtures.code.get(), EVP_sha256()) &&
+                    !leaf.timestamp_present && result.status == "valid" && result.trust == "trusted",
+                    "identity not derived from actual signer");
+                require(result.authentihash_sha256 == result.signatures.at(0).embedded_digest,
+                    "strict fingerprint differs from embedded digest");
+                opts.revoked_certificates = fixtures.directory / "denied.txt";
+                auto list = thumbprint(fixtures.intermediate.get(), EVP_sha256());
+                write(opts.revoked_certificates, Bytes(list.begin(), list.end()));
+                valid(pesign::analyze_bytes(bytes, opts), "unrelated certificate on local list");
+                list = "# test\n" + leaf.certificate_sha1 + "\n";
+                write(opts.revoked_certificates, Bytes(list.begin(), list.end()));
+                const auto denied = pesign::analyze_bytes(bytes, opts);
+                require(first(denied).revocation == "revoked" && denied.verification.overall == "invalid",
+                        "denied certificate accepted");
+                opts.revoked_certificates.clear();
+                auto no_eku = certificate(fixtures.signer_key.get(), 61, "No EKU", fixtures.intermediate.get(),
+                                          fixtures.intermediate_key.get());
+                auto no_eku_message = fixtures.signature(no_eku.get());
+                require(first(pesign::analyze_bytes(attach(image(), no_eku_message.get()), opts)).certificate_chain
+                        == "untrusted", "missing code signing EKU accepted in isolated mode");
+                opts.offline_roots = fixtures.directory / "nonroot.pem";
+                pem(opts.offline_roots, fixtures.intermediate.get());
+                bool rejected = false;
+                try { pesign::analyze_bytes(bytes, opts); } catch (const pesign::ParseError&) { rejected = true; }
+                require(rejected, "intermediate accepted as offline root");
+            }},
+            {"standalone catalog authenticates its CTL without a PE member", [&] {
+                auto p7 = catalog(fixtures, image_hash(image()));
+                auto opts = options(fixtures);
+                opts.filename_hint = "test.CAT";
+                const auto result = pesign::analyze_bytes(der(p7.get(), i2d_PKCS7), opts);
+                valid(result, "standalone catalog");
+                require(result.subject == "catalog" && result.catalog_file.empty(), "CAT subject");
+            }},
+            {"WIM signature extent and digest", [&] {
+                Bytes wim(256, 0);
+                std::copy_n("MSWIM", 5, wim.begin());
+                put32(wim, 8, 208);
+                put32(wim, 188, 256);
+                const auto content = indirect_data(hash(wim), NID_sha256, "1.3.6.1.4.1.311.2.1.30");
+                auto p7 = signed_data(content);
+                signer(p7.get(), fixtures.code.get(), fixtures.signer_key.get(), content_bytes(content));
+                ssl_check(PKCS7_add_certificate(p7.get(), fixtures.intermediate.get()) == 1, "issuer");
+                const auto signature = der(p7.get(), i2d_PKCS7);
+                put32(wim, 180, static_cast<std::uint32_t>(signature.size()));
+                auto bytes = concat(wim, signature);
+                valid(pesign::analyze_bytes(bytes, options(fixtures)), "WIM");
+                bytes[210] ^= 1;
+                const auto bad = pesign::analyze_bytes(bytes, options(fixtures));
+                require(bad.subject == "wim" && first(bad).content_digest == "invalid" &&
+                        first(bad).signature_value == "valid", "WIM content change");
+                bytes.push_back(0);
+                require(pesign::analyze_bytes(bytes, options(fixtures)).status == "malformed", "WIM trailing data");
+            }},
+#ifdef PESIGN_EXTENDED_FORMATS
+            {"CAB reserve area and content binding", [&] {
+                Bytes cab(80, 0);
+                std::copy_n("MSCF", 4, cab.begin());
+                put32(cab, 8, 80);
+                put32(cab, 16, 60);
+                put16(cab, 30, 4);
+                put32(cab, 36, 20);
+                put32(cab, 40, 0x100000);
+                put32(cab, 44, 80);
+                Bytes stream(cab.begin(), cab.begin() + 4);
+                stream.insert(stream.end(), cab.begin() + 8, cab.begin() + 34);
+                stream.insert(stream.end(), cab.begin() + 56, cab.end());
+                const auto signature = signed_digest(fixtures, hash(stream), "1.3.6.1.4.1.311.2.1.25");
+                put32(cab, 48, static_cast<std::uint32_t>(signature.size()));
+                auto bytes = concat(cab, signature);
+                valid(pesign::analyze_bytes(bytes, options(fixtures)), "CAB");
+                bytes[74] ^= 1;
+                const auto bad = pesign::analyze_bytes(bytes, options(fixtures));
+                require(bad.status == "invalid" && first(bad).signature_value == "valid", "CAB content change");
+            }},
+            {"script content and recovery of signer identity", [&] {
+                auto opts = options(fixtures);
+                opts.filename_hint = "example.ps1";
+                const std::string body = "Write-Output 'hello'";
+                const auto signature = signed_digest(fixtures, hash(utf16(body)), "1.3.6.1.4.1.311.2.1.30");
+                auto text = body + "\r\n# SIG # Begin signature block\r\n# " + base64(signature) +
+                    "\r\n# SIG # End signature block\r\n";
+                const auto result = pesign::analyze_bytes(Bytes(text.begin(), text.end()), opts);
+                valid(result, "PowerShell");
+                const std::string legacy = "# \xc2\xb2";
+                const auto ansi_signature = signed_digest(fixtures, hash(utf16(legacy)), "1.3.6.1.4.1.311.2.1.30");
+                const auto ansi = legacy + "\r\n# SIG # Begin signature block\r\n# " + base64(ansi_signature) +
+                    "\r\n# SIG # End signature block\r\n";
+                const auto legacy_result = pesign::analyze_bytes(Bytes(ansi.begin(), ansi.end()), opts);
+                valid(legacy_result, "Windows-1252 script");
+                require(!legacy_result.warnings.empty(), "undisclosed legacy encoding fallback");
+                text[15] = 'X';
+                const auto bad = pesign::analyze_bytes(Bytes(text.begin(), text.end()), opts);
+                require(bad.status == "invalid" && first(bad).cms_signature == "valid" &&
+                    !bad.signatures.at(0).signers.at(0).certificate_sha256.empty(), "script evidence lost");
+            }},
+            {"detached RDP signs only the declared settings", [&] {
+                auto opts = options(fixtures);
+                opts.filename_hint = "test.rdp";
+                const std::string settings = "Full Address:s:host\r\nSignScope:s:Full Address\r\n";
+                auto p7 = own<PKCS7, PKCS7_free>(PKCS7_new(), "RDP");
+                ssl_check(PKCS7_set_type(p7.get(), NID_pkcs7_signed) == 1 &&
+                    PKCS7_content_new(p7.get(), NID_pkcs7_data) == 1 &&
+                    PKCS7_set_detached(p7.get(), 1) == 1, "RDP detached content");
+                signer(p7.get(), fixtures.code.get(), fixtures.signer_key.get(),
+                    utf16(settings + '\0'), "1.2.840.113549.1.7.1");
+                ssl_check(PKCS7_add_certificate(p7.get(), fixtures.intermediate.get()) == 1, "issuer");
+                const auto signature = der(p7.get(), i2d_PKCS7);
+                Bytes header(12, 0);
+                put32(header, 0, 0x10001);
+                put32(header, 4, 1);
+                put32(header, 8, static_cast<std::uint32_t>(signature.size()));
+                auto text = settings + "other:i:1\r\nSignature:s:" + base64(concat(header, signature)) + "\r\n";
+                const auto good = pesign::analyze_bytes(Bytes(text.begin(), text.end()), opts);
+                valid(good, "RDP");
+                require(good.signed_scope == "Full Address", "RDP scope not reported");
+                text[15] = 'X';
+                const auto changed = pesign::analyze_bytes(Bytes(text.begin(), text.end()), opts);
+                require(first(changed).signed_content == "invalid" && first(changed).signature_value == "valid",
+                        "RDP protected setting change");
+                text += "Full Address:s:duplicate\r\n";
+                require(pesign::analyze_bytes(Bytes(text.begin(), text.end()), opts).status == "malformed",
+                        "ambiguous RDP record");
+            }},
+#endif
             {"independent Authenticode digests for PE32 and PE32+", [&] {
                 for (bool plus : {false, true}) {
                     const auto bytes = image(plus);
@@ -300,7 +516,8 @@ int run(int argc, Char** argv) {
                 auto* primary = sk_PKCS7_SIGNER_INFO_value(p7->d.sign->signer_info, 0);
                 primary->enc_digest->data[0] ^= 1;
                 const auto result = pesign::analyze_bytes(attach(image(), p7.get()), options(fixtures));
-                require(first(result).cms_signature != "valid" && first(result).overall != "valid",
+                require(first(result).signed_content == "valid" && first(result).signature_value == "invalid" &&
+                        first(result).cms_signature != "valid" && first(result).overall != "valid",
                         "modified RSA signature was accepted");
             }},
             {"SPC authenticated digest excludes its DER wrapper", [&] {
@@ -309,7 +526,8 @@ int run(int argc, Char** argv) {
                 signer(p7.get(), fixtures.code.get(), fixtures.signer_key.get(), content);
                 ssl_check(PKCS7_add_certificate(p7.get(), fixtures.intermediate.get()) == 1, "intermediate");
                 const auto result = pesign::analyze_bytes(attach(image(), p7.get()), options(fixtures));
-                require(first(result).cms_signature != "valid", "non-Authenticode content hash was accepted");
+                require(first(result).cms_signature != "valid" && first(result).signed_content == "invalid" &&
+                        first(result).signature_value == "valid", "attribute mismatch masked an intact signature value");
             }},
             {"signed attributes require unique messageDigest and matching contentType", [&] {
                 auto duplicate = fixtures.signature();

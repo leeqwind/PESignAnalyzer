@@ -75,24 +75,27 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Install Rust target for 32-bit Windows
+        if: matrix.architecture == 'Win32'
+        run: rustup target add i686-pc-windows-msvc
       - name: Linux dependencies and configure
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libssl-dev libcurl4-openssl-dev
-          cmake -S source/openssl -B build/openssl -DCMAKE_BUILD_TYPE=Release
+          cmake -S source/openssl -B build/openssl -DPESIGN_EXTENDED_FORMATS=ON -DCMAKE_BUILD_TYPE=Release
       - name: macOS dependencies and configure
         if: runner.os == 'macOS'
         run: |
           brew install openssl@3 curl dylibbundler
-          cmake -S source/openssl -B build/openssl -DCMAKE_BUILD_TYPE=Release -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" -DCURL_ROOT="$(brew --prefix curl)"
+          cmake -S source/openssl -B build/openssl -DPESIGN_EXTENDED_FORMATS=ON -DCMAKE_BUILD_TYPE=Release -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" -DCURL_ROOT="$(brew --prefix curl)"
       - name: Windows dependencies and configure
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install "openssl:${{ matrix.triplet }}" "curl:${{ matrix.triplet }}"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake -S source/openssl -B build/openssl -A ${{ matrix.architecture }} "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }} -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          cmake -S source/openssl -B build/openssl -DPESIGN_EXTENDED_FORMATS=ON -A ${{ matrix.architecture }} "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }} -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
       - name: Build
         run: cmake --build build/openssl --config Release --parallel
       - name: Test

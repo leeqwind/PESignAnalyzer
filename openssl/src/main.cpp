@@ -7,7 +7,7 @@
 namespace {
 void usage() {
     std::cout << "PESignAnalyzerOpenSSL " << pesign::version << "\n"
-              << "Usage: PESignAnalyzerOpenSSL [options] <PE file>\n"
+              << "Usage: PESignAnalyzerOpenSSL [options] <file>\n"
               << "Default: parse metadata and resolve local certificate chains; use --verify to validate.\n"
               << "  --batch                     Analyze multiple files; --json writes one object per file.\n"
               << "  --json                      Print JSON.\n"
@@ -17,6 +17,8 @@ void usage() {
               << "  -c, --catalog <file>        Catalog fallback.\n"
               << "  --catalog-dir <directory>   Search catalogs recursively; repeatable.\n"
               << "  --embedded-only             Disable catalog fallback.\n"
+              << "  --offline-roots <file>      Verify with self-signed PEM roots only, without downloads.\n"
+              << "  --revoked-certificates <file>  Deny listed signer SHA-1/SHA-256 fingerprints.\n"
               << "  --ca-file <file>            Additional trusted PEM roots.\n"
               << "  --ca-dir <directory>        Trusted PEM/DER root directory.\n"
               << "  --no-system-roots           Use only explicit trusted roots.\n"
@@ -33,7 +35,7 @@ bool known_option(const std::string& argument) {
     static const char* const flags[] = {"--", "--json", "--batch", "--help", "-h", "/?", "--version",
         "-V", "--verify", "--strict-timestamps", "--embedded-only", "--no-system-roots", "--catalog",
         "-c", "--catalog-dir", "--ca-file", "--ca-dir", "--crl-file", "--crl-dir", "--revocation-cache",
-        "--revocation", "--network-timeout"};
+        "--revocation", "--network-timeout", "--offline-roots", "--revoked-certificates"};
     for (const auto* flag : flags) if (argument == flag) return true;
     return argument.compare(0, 10, "--catalog=") == 0;
 }
@@ -45,6 +47,14 @@ int analyze(const std::filesystem::path& file, const pesign::Options& settings, 
     } catch (const pesign::ParseError& error) {
         result.file = file.u8string();
         result.signature_type = "unknown";
+        result.subject = error.issue_code.empty() ? "unknown" : "pe";
+        if (!error.issue_code.empty()) {
+            result.status = error.issue_code == "signature_limit_exceeded" ? "resource_exhausted" : "malformed";
+            pesign::Issue issue;
+            issue.code = error.issue_code;
+            issue.reason = error.what();
+            result.issues.push_back(issue);
+        }
         result.errors.push_back(error.what());
         if (!json) {
             std::cerr << "Error: " << result.file << ": " << error.what() << '\n';
@@ -53,7 +63,7 @@ int analyze(const std::filesystem::path& file, const pesign::Options& settings, 
     }
     std::cout << (json ? pesign::to_json(result) : pesign::to_text(result)) << '\n';
     if (!result.errors.empty()) return 3;
-    if (result.signatures.empty()) return 1;
+    if (result.signatures.empty()) return result.status == "unsigned" ? 1 : 3;
     if (settings.verify || settings.revocation != pesign::RevocationMode::none) {
         if (result.verification.overall == "indeterminate") return 4;
         if (result.verification.overall != "valid") return 3;
@@ -90,6 +100,7 @@ int run(int argc, Char** argv) {
         else if (options && (argument == "--catalog" || argument == "-c" ||
             argument == "--catalog-dir" || argument == "--ca-file" || argument == "--ca-dir" ||
             argument == "--crl-file" || argument == "--crl-dir" || argument == "--revocation-cache" ||
+            argument == "--offline-roots" || argument == "--revoked-certificates" ||
             argument == "--revocation" || argument == "--network-timeout")) {
             if (++i >= argc || !*argv[i] || known_option(std::filesystem::path(argv[i]).u8string())) {
                 std::cerr << "Error: " << argument << " requires a value.\n"; return 2;
@@ -99,6 +110,8 @@ int run(int argc, Char** argv) {
             const std::string value_text(utf8_value.begin(), utf8_value.end());
             if (argument == "--catalog" || argument == "-c") settings.catalog = value;
             else if (argument == "--catalog-dir") settings.catalog_directories.push_back(value);
+            else if (argument == "--offline-roots") { settings.offline_roots = value; settings.verify = true; }
+            else if (argument == "--revoked-certificates") { settings.revoked_certificates = value; settings.verify = true; }
             else if (argument == "--ca-file") settings.ca_file = value;
             else if (argument == "--ca-dir") settings.ca_directory = value;
             else if (argument == "--crl-file") settings.crl_file = value;
@@ -136,6 +149,11 @@ int run(int argc, Char** argv) {
     }
     if (settings.embedded_only && (!settings.catalog.empty() || !settings.catalog_directories.empty())) {
         std::cerr << "Error: --embedded-only conflicts with catalog options.\n"; return 2;
+    }
+    if (!settings.offline_roots.empty() && (!settings.ca_file.empty() || !settings.ca_directory.empty() ||
+        settings.revocation != pesign::RevocationMode::none)) {
+        std::cerr << "Error: --offline-roots conflicts with other root sources and cache/online checks.\n";
+        return 2;
     }
     int status = 0;
     for (const auto& path : paths) {

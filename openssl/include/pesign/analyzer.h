@@ -10,11 +10,13 @@
 
 namespace pesign {
 
-inline constexpr const char* version = "0.3.0";
+inline constexpr const char* version = "0.4.0";
 
 class ParseError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
+    ParseError(const char* message, const char* code) : std::runtime_error(message), issue_code(code) {}
+    std::string issue_code;
 };
 
 struct Algorithm {
@@ -33,6 +35,13 @@ struct Certificate {
     std::string not_after;
     Algorithm signature_algorithm;
     std::vector<std::string> crl_distribution_points;
+    std::string common_name;
+    std::string issuer_common_name;
+    std::string country;
+    std::string locality;
+    std::string organization;
+    std::string email;
+    std::string full_name;
 };
 
 enum class RevocationMode { none, cache, online };
@@ -52,6 +61,9 @@ struct Options {
     std::filesystem::path revocation_cache;
     unsigned network_timeout_seconds = 10;
     std::time_t verification_time = 0; // 0 means current time; library/test override.
+    std::filesystem::path offline_roots; // Exclusive strict PEM root bundle, implies verification.
+    std::filesystem::path revoked_certificates; // Local signer SHA-1/SHA-256 list.
+    std::string filename_hint; // Extension hint for analyze_bytes (e.g. "sample.msi").
 };
 
 struct Verification {
@@ -65,6 +77,9 @@ struct Verification {
     std::string verification_time;
     std::vector<Certificate> chain;
     std::vector<std::string> details;
+    std::string signed_content = "not_checked";
+    std::string signature_value = "not_checked";
+    std::string certificate_chain_error;
 };
 
 struct Timestamp {
@@ -93,6 +108,11 @@ struct Signer {
     std::vector<Timestamp> timestamps;
     CertificateChain certificate_chain; // Locally resolved metadata, separate from verification.
     Verification verification;
+    bool timestamp_present = false;
+    std::string common_name;
+    std::string issuer_common_name;
+    std::string certificate_sha1;
+    std::string certificate_sha256;
 };
 
 struct Signature {
@@ -106,6 +126,8 @@ struct Signature {
     std::vector<Certificate> certificates; // Embedded bag, not a verified chain.
     std::vector<Signer> signers;
     Verification verification;
+    std::string computed_digest;
+    std::string status = "not_checked"; // Content integrity, independent of trust.
 };
 
 struct CertificateRecord {
@@ -113,6 +135,18 @@ struct CertificateRecord {
     std::uint32_t length = 0;
     std::uint16_t revision = 0;
     std::uint16_t type = 0;
+};
+
+struct Issue {
+    std::string code;
+    std::string status;
+    std::string reason;
+    int signature_index = -1;
+    int signer_index = -1;
+    int first_section_index = -1;
+    int second_section_index = -1;
+    std::uint64_t overlap_start = 0;
+    std::uint64_t overlap_end = 0;
 };
 
 struct Analysis {
@@ -127,13 +161,19 @@ struct Analysis {
     std::vector<std::string> errors;
     std::string signature_type = "none";
     std::string catalog_file;
-    Verification verification; // Summary of primary signature's first signer.
+    Verification verification; // Primary signer details with an all-signers overall verdict.
+    std::string subject = "pe";
+    std::string signed_scope; // RDP settings only.
+    std::string status = "not_checked"; // Integrity of at least one signature, subject to layout checks.
+    std::string trust = "not_checked";
+    std::string authentihash_sha256; // Strict PE layout only, including unsigned images.
+    std::vector<Issue> issues;
 };
 
 // Metadata fields are declarations; verification verdicts are separate and
-// populated when verify, strict_timestamps, or a revocation mode requests validation.
-// Invalid PE structure throws ParseError; malformed PKCS#7 records/attributes
-// are reported in Analysis::errors. File and Options overloads resolve a local
+// populated on verification (also implied by offline_roots and revoked_certificates).
+// Unsafe PE layouts throw ParseError. Recoverable table errors and section overlaps
+// retain signer evidence in a malformed report. File and Options overloads resolve a local
 // certificate chain without network or trust validation; analyze_bytes without
 // Options only parses embedded metadata.
 Analysis analyze_file(const std::filesystem::path& file);

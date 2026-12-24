@@ -28,8 +28,6 @@ constexpr const char* microsoft_timestamp_oid = "1.3.6.1.4.1.311.3.3.1";
 constexpr const char* standard_timestamp_oid = "1.2.840.113549.1.9.16.2.14";
 constexpr const char* tst_info_oid = "1.2.840.113549.1.9.16.1.4";
 constexpr std::size_t max_payload = 64u * 1024u * 1024u;
-constexpr int max_attributes = 4096;
-constexpr int max_certificates = 512;
 constexpr int max_timestamps = 64;
 
 template <typename T, void (*Free)(T*)>
@@ -71,12 +69,12 @@ bool zero_tail(const unsigned char* start, const unsigned char* end) {
     return std::all_of(start, end, [](unsigned char byte) { return byte == 0; });
 }
 
-Handle<PKCS7, PKCS7_free> decode(Bytes value) {
+Handle<PKCS7, PKCS7_free> decode(Bytes value, bool nested = false) {
     Handle<PKCS7, PKCS7_free> result(nullptr, PKCS7_free);
     if (!value.data || !value.size || value.size > max_payload || value.size > LONG_MAX) return result;
     const auto* cursor = value.data;
     result.reset(d2i_PKCS7(nullptr, &cursor, static_cast<long>(value.size)));
-    if (!result || !zero_tail(cursor, value.data + value.size) ||
+    if (!result || value.data + value.size - cursor > (nested ? 0 : 7) || !zero_tail(cursor, value.data + value.size) ||
         !PKCS7_type_is_signed(result.get()) || !result->d.sign) result.reset();
     return result;
 }
@@ -272,18 +270,23 @@ bool verify_signature_value(PKCS7_SIGNER_INFO* signer, X509* certificate,
 
 bool verify_signer(PKCS7_SIGNER_INFO* signer, X509* certificate, Bytes content,
                    const ASN1_OBJECT* content_type, bool countersignature, Verification& verification) {
-    if (!signer || !certificate || !content.data) {
-        detail(verification, "Signer certificate or signed content is missing or ambiguous");
+    if (!signer) return false;
+    const EVP_MD* md = digest_algorithm(signer->digest_alg);
+    if (!md) {
+        verification.signed_content = verification.signature_value = "unsupported";
+        detail(verification, "Unsupported or malformed signer digest algorithm");
         return false;
     }
-    const EVP_MD* md = digest_algorithm(signer->digest_alg);
-    if (!md) { detail(verification, "Unsupported or malformed signer digest algorithm"); return false; }
     const int count = signer->auth_attr ? sk_X509_ATTRIBUTE_num(signer->auth_attr) : 0;
-    if (count > max_attributes || ((countersignature || content_type) && count == 0)) {
-        detail(verification, "Signed attributes are missing or exceed their resource limit"); return false;
+    if (!count || count > max_attributes) {
+        verification.signed_content = count ? "resource_exhausted" : "malformed";
+        detail(verification, "Signed attributes are missing or exceed their resource limit");
+        return false;
     }
+    // Attribute binding and the public-key signature are independent observations.
+    verification.signed_content = "invalid";
     std::vector<unsigned char> encoded_attributes;
-    if (count) {
+    {
         bool valid = true;
         const ASN1_TYPE* imprint = single_attribute(signer->auth_attr, NID_pkcs9_messageDigest, valid);
         const ASN1_TYPE* type = single_attribute(signer->auth_attr, NID_pkcs9_contentType, valid);
@@ -297,11 +300,18 @@ bool verify_signer(PKCS7_SIGNER_INFO* signer, X509* certificate, Bytes content,
             (!countersignature && (!type || type->type != V_ASN1_OBJECT ||
                 !content_type || OBJ_cmp(type->value.object, content_type)))) {
             detail(verification, "Signed messageDigest or contentType does not match the signed content");
+        } else verification.signed_content = "valid";
+        if (!certificate) {
+            detail(verification, "Signer certificate is missing or ambiguous");
             return false;
         }
         const int length = ASN1_item_i2d(reinterpret_cast<ASN1_VALUE*>(signer->auth_attr), nullptr,
                                          ASN1_ITEM_rptr(PKCS7_ATTR_VERIFY));
-        if (length <= 0 || static_cast<std::size_t>(length) > max_payload) return false;
+        if (length <= 0 || static_cast<std::size_t>(length) > max_signed_metadata) {
+            verification.signature_value = length <= 0 ? "malformed" : "resource_exhausted";
+            detail(verification, "Invalid or oversized signed attributes");
+            return false;
+        }
         encoded_attributes.resize(static_cast<std::size_t>(length));
         auto* cursor = encoded_attributes.data();
         if (ASN1_item_i2d(reinterpret_cast<ASN1_VALUE*>(signer->auth_attr), &cursor,
@@ -315,7 +325,8 @@ bool verify_signer(PKCS7_SIGNER_INFO* signer, X509* certificate, Bytes content,
         detail(verification, "Signature value verification failed" + (error.empty() ? std::string() : ": " + error));
     }
     ERR_clear_error();
-    return valid;
+    verification.signature_value = valid ? "valid" : "invalid";
+    return valid && verification.signed_content == "valid";
 }
 
 std::optional<std::time_t> timestamp_time(const ASN1_TIME* value) {
@@ -609,8 +620,12 @@ std::vector<std::uint8_t> unhex(const std::string& value) {
     return output;
 }
 
-std::string content_verification(PKCS7* p7, const Signature& signature, Bytes encoded,
+std::string content_verification(PKCS7* p7, Signature& signature, Bytes encoded,
                                   const std::vector<std::uint8_t>& pe, const AnalysisContext& options, bool catalog, Verification& output) {
+    if (options.subject == "remote_desktop")
+        return signature.content_type == "1.2.840.113549.1.7.1" && !options.detached.empty() ? "valid" : "invalid";
+    if (options.subject == "catalog")
+        return signature.content_type == ctl_oid && catalog_content_valid(encoded.data, encoded.size) ? "valid" : "invalid";
     if (catalog) {
         if (signature.content_type != ctl_oid) { detail(output, "Catalog content type is not Microsoft CTL"); return "invalid"; }
         static constexpr const char* algorithms[] = {"2.16.840.1.101.3.4.2.1", "1.3.14.3.2.26",
@@ -618,34 +633,52 @@ std::string content_verification(PKCS7* p7, const Signature& signature, Bytes en
         for (const char* algorithm : algorithms) {
             try {
                 const auto& digest = options.digest(pe, algorithm);
-                if (catalog_content_contains(encoded.data, encoded.size, digest)) return "valid";
+                if (catalog_content_contains(encoded.data, encoded.size, digest)) {
+                    signature.computed_digest = hex_bytes(digest);
+                    return "valid";
+                }
             } catch (const ParseError& error) { detail(output, error.what()); }
         }
         detail(output, "The PE Authenticode digest is absent from the catalog members");
         return "invalid";
     }
     if (!p7 || signature.content_type != spc_oid || signature.digest_algorithm.oid.empty()) return "error";
+    if (options.subject == "app_package") {
+        if (options.digests.empty()) return "invalid";
+        signature.computed_digest = hex_bytes(options.digests.begin()->second);
+        return !signature.computed_digest.empty() && signature.computed_digest == signature.embedded_digest
+            ? "valid" : "invalid";
+    }
     const auto expected = unhex(signature.embedded_digest);
     if (expected.empty()) return "error";
     try {
         const auto& actual = options.digest(pe, signature.digest_algorithm.oid);
+        signature.computed_digest = hex_bytes(actual);
         if (actual.size() == expected.size() && CRYPTO_memcmp(actual.data(), expected.data(), actual.size()) == 0)
             return "valid";
-        detail(output, "The embedded image digest does not match the PE Authenticode digest");
+        detail(output, "The embedded digest does not match the recomputed Authenticode digest");
         return "invalid";
-    } catch (const ParseError& error) { detail(output, error.what()); return "error"; }
+    } catch (const ParseError& error) {
+        detail(output, error.what());
+        return options.subject == "script" ? "invalid" : "unsupported";
+    }
 }
 
 void verify_decoded(PKCS7* p7, std::size_t index, const std::vector<std::uint8_t>& pe,
                     const AnalysisContext& options, Analysis& analysis, bool catalog, unsigned depth) {
-    if (index >= analysis.signatures.size() || depth > 8) return;
+    if (index >= analysis.signatures.size() || depth > max_depth) return;
     Signature& signature = analysis.signatures[index];
     Bytes encoded, content;
-    const bool has_content = signed_content(p7, encoded, content);
+    bool has_content = signed_content(p7, encoded, content);
+    if (options.subject == "remote_desktop") {
+        PKCS7* inner = p7->d.sign->contents;
+        has_content = inner && PKCS7_type_is_data(inner) && !inner->d.data && !options.detached.empty();
+        content = {options.detached.data(), options.detached.size()};
+    }
     Verification image;
     image.content_digest = has_content ? content_verification(p7, signature, encoded, pe, options, catalog, image) : "error";
     STACK_OF(PKCS7_SIGNER_INFO)* signers = PKCS7_get_signer_info(p7);
-    const int count = signers ? std::min(sk_PKCS7_SIGNER_INFO_num(signers), 128) : 0;
+    const int count = signers ? std::min(sk_PKCS7_SIGNER_INFO_num(signers), max_signers) : 0;
     std::size_t metadata_signer = 0;
     struct Nested { Bytes data; int signer; };
     std::vector<Nested> nested;
@@ -653,6 +686,7 @@ void verify_decoded(PKCS7* p7, std::size_t index, const std::vector<std::uint8_t
         PKCS7_SIGNER_INFO* signer = sk_PKCS7_SIGNER_INFO_value(signers, i);
         if (!signer) continue;
         if (metadata_signer >= signature.signers.size()) break;
+        const auto& identity = signature.signers[metadata_signer];
         Verification& verification = signature.signers[metadata_signer++].verification;
         verification = image;
         verification.cms_signature = "invalid";
@@ -663,13 +697,21 @@ void verify_decoded(PKCS7* p7, std::size_t index, const std::vector<std::uint8_t
         const ASN1_OBJECT* content_type = p7->d.sign->contents ? p7->d.sign->contents->type : nullptr;
         if (has_content && verify_signer(signer, certificate, content, content_type, false, verification))
             verification.cms_signature = "valid";
-        const auto time = verify_timestamps(signer, p7->d.sign->cert, options, verification, p7->d.sign->crl);
+        auto time = verify_timestamps(signer, p7->d.sign->cert, options, verification, p7->d.sign->crl);
+        if (!options.offline_roots.empty()) time.reset();
         const ChainResult chain = verify_chain(certificate, p7->d.sign->cert, options, time, false, p7->d.sign->crl);
         verification.certificate_chain = chain.status;
         verification.error_code = chain.error_code;
+        if (chain.status != "trusted" && !chain.details.empty())
+            verification.certificate_chain_error = chain.details.back();
         verification.chain = chain.chain;
         for (const auto& text : chain.details) detail(verification, text);
         merge_revocation(verification.revocation, chain.revocation);
+        if (certificate && (options.revoked.count(identity.certificate_sha1) ||
+                            options.revoked.count(identity.certificate_sha256))) {
+            verification.revocation = "revoked";
+            detail(verification, "Signer certificate appears on the local revocation list");
+        }
         verification.verification_time = format_time(time.value_or(options.verification_time ?
             options.verification_time : std::time(nullptr)));
         finalize(verification);
@@ -677,7 +719,7 @@ void verify_decoded(PKCS7* p7, std::size_t index, const std::vector<std::uint8_t
         for (int j = 0; j < attributes; ++j) {
             X509_ATTRIBUTE* attr = sk_X509_ATTRIBUTE_value(signer->unauth_attr, j);
             if (!attr || oid(X509_ATTRIBUTE_get0_object(attr)) != nested_oid) continue;
-            for (int k = 0; k < X509_ATTRIBUTE_count(attr) && nested.size() < 64; ++k)
+            for (int k = 0; k < X509_ATTRIBUTE_count(attr) && nested.size() < max_signatures; ++k)
                 nested.push_back({attribute_bytes(X509_ATTRIBUTE_get0_type(attr, k)), i});
         }
     }
@@ -688,11 +730,12 @@ void verify_decoded(PKCS7* p7, std::size_t index, const std::vector<std::uint8_t
         if (analysis.signatures[i].parent_signature == static_cast<int>(index)) children.push_back(i);
     std::size_t child = 0;
     for (const auto& raw : nested) {
-        auto parsed = decode(raw.data);
+        if (child >= children.size()) break;
+        auto parsed = decode(raw.data, true);
         if (!parsed) { ERR_clear_error(); continue; }
         while (child < children.size() && analysis.signatures[children[child]].parent_signer != raw.signer) ++child;
         if (child >= children.size()) break;
-        verify_decoded(parsed.get(), children[child++], pe, options, analysis, false, depth + 1);
+        verify_decoded(parsed.get(), children[child++], pe, options, analysis, catalog, depth + 1);
     }
 }
 

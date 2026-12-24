@@ -4,6 +4,7 @@
 
 # CMake build trees and generated metadata
 .build/
+/openssl/formats/target/
 build/
 out/
 cmake-build-*/

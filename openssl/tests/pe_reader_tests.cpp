@@ -47,6 +47,7 @@ Bytes image(bool plus = false, std::uint32_t count = 16) {
     put16(bytes, pe_offset + 6, 1);
     put16(bytes, pe_offset + 20, static_cast<std::uint16_t>(directories(plus) + count * 8));
     put16(bytes, optional_offset, plus ? 0x020b : 0x010b);
+    put32(bytes, optional_offset + 60, 0x200);
     put32(bytes, optional_offset + directories(plus) - 4, count);
     const auto section = sections(plus, count);
     put32(bytes, section + 12, 0x1000); // The RVA intentionally differs from the file offset.
@@ -241,7 +242,9 @@ void file_paths() {
         output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         require(static_cast<bool>(output), "write Unicode test path");
     }
-    const auto result = pesign::analyze_file(file);
+    pesign::Options options;
+    options.embedded_only = true;
+    const auto result = pesign::analyze_file(file, options);
     const auto utf8_path = file.u8string();
     require(result.file == std::string(utf8_path.begin(), utf8_path.end()), "UTF-8 output path");
     require(result.pe_format == "PE32+", "read binary PE image from Unicode path");

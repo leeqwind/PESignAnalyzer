@@ -212,6 +212,10 @@ bool visit_members(View encoded, const pesign_catalog::VisitMember& visit) {
 }
 } // namespace
 
+bool catalog_content_valid(const std::uint8_t* data, std::size_t size) {
+    return visit_members({data, size}, [](const std::uint8_t*, std::size_t) {});
+}
+
 bool catalog_content_contains(const std::uint8_t* data, std::size_t size,
                               const std::vector<std::uint8_t>& digest) {
     bool found = false;
@@ -223,25 +227,36 @@ bool catalog_content_contains(const std::uint8_t* data, std::size_t size,
 
 Analysis analyze_with_options(const std::vector<std::uint8_t>& bytes,
     const std::filesystem::path& file, const Options& settings) {
-    const AnalysisContext options(settings);
+    AnalysisContext options(settings);
     if (options.embedded_only && (!options.catalog.empty() || !options.catalog_directories.empty()))
         throw ParseError("embedded_only conflicts with catalog options");
     if (options.network_timeout_seconds == 0 || options.network_timeout_seconds > 300)
         throw ParseError("Network timeout must be between 1 and 300 seconds");
-    Analysis result = parse_pe_metadata(bytes, &options);
-    result.file = utf8(file);
+    configure_trust(options);
+    Analysis result;
     const bool verify = options.verify || options.strict_timestamps || options.revocation != RevocationMode::none;
+    if (analyze_subject(bytes, file.empty() ? options.filename_hint : utf8(file), options, result, verify, true)) {
+        result.file = utf8(file);
+        summarize(result, verify);
+        return result;
+    }
+    result = parse_pe_metadata(bytes, &options);
+    result.file = utf8(file);
+    options.allow_overlap = std::any_of(result.issues.begin(), result.issues.end(),
+        [](const Issue& issue) { return issue.code == "pe_section_raw_overlap"; });
+    if (verify && !options.allow_overlap)
+        result.authentihash_sha256 = hex_bytes(options.digest(bytes, sha256_oid));
     if (!result.signatures.empty()) {
         result.signature_type = "embedded";
         if (verify) {
             for (std::size_t i = 0; i < result.certificate_records.size(); ++i) {
                 const auto& record = result.certificate_records[i];
-                if (record.type == 2)
+                if (record.type == 2 && (record.revision == 0x0100 || record.revision == 0x0200))
                     verify_pkcs7(bytes.data() + static_cast<std::size_t>(record.offset) + 8,
                         record.length - 8, i, bytes, options, result, false);
             }
         }
-    } else if (result.errors.empty() && !options.embedded_only) {
+    } else if (result.errors.empty() && result.issues.empty() && !options.embedded_only) {
         auto catalog = options.catalog;
         std::vector<std::uint8_t> payload;
         if (catalog.empty()) catalog = discover(bytes, options, !file.empty(), result, payload);
@@ -253,6 +268,7 @@ Analysis analyze_with_options(const std::vector<std::uint8_t>& bytes,
                     result.verification.content_digest = "invalid";
                     result.verification.overall = "invalid";
                 }
+                result.status = "invalid";
                 return result;
             }
         }
@@ -265,8 +281,7 @@ Analysis analyze_with_options(const std::vector<std::uint8_t>& bytes,
             }
         }
     }
-    if (verify && !result.signatures.empty() && !result.signatures.front().signers.empty())
-        result.verification = result.signatures.front().signers.front().verification;
+    summarize(result, verify);
     return result;
 }
 } // namespace pesign::detail

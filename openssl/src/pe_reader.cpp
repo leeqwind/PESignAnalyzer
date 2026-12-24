@@ -1,4 +1,5 @@
 #include "verification_internal.h"
+#include "shared/pe_layout.h"
 
 #include <algorithm>
 #include <fstream>
@@ -11,35 +12,7 @@ namespace pesign {
 namespace {
 
 constexpr std::uint64_t max_file_size = 1024ULL * 1024ULL * 1024ULL;
-constexpr std::size_t max_certificate_records = 4096;
-
-class Reader {
-public:
-    explicit Reader(const std::vector<std::uint8_t>& bytes) : bytes_(bytes) {}
-
-    void require(std::size_t offset, std::size_t length, const char* what) const {
-        if (offset > bytes_.size() || length > bytes_.size() - offset) {
-            throw ParseError(std::string("Truncated or out-of-bounds ") + what);
-        }
-    }
-
-    std::uint16_t u16(std::size_t offset) const {
-        require(offset, 2, "16-bit field");
-        return static_cast<std::uint16_t>(bytes_[offset]) |
-               static_cast<std::uint16_t>(static_cast<std::uint16_t>(bytes_[offset + 1]) << 8);
-    }
-
-    std::uint32_t u32(std::size_t offset) const {
-        require(offset, 4, "32-bit field");
-        return static_cast<std::uint32_t>(bytes_[offset]) |
-               (static_cast<std::uint32_t>(bytes_[offset + 1]) << 8) |
-               (static_cast<std::uint32_t>(bytes_[offset + 2]) << 16) |
-               (static_cast<std::uint32_t>(bytes_[offset + 3]) << 24);
-    }
-
-private:
-    const std::vector<std::uint8_t>& bytes_;
-};
+constexpr std::size_t max_certificate_records = 32;
 
 std::string hex16(std::uint16_t value) {
     std::ostringstream out;
@@ -55,128 +28,82 @@ std::string record_label(std::size_t index) {
 
 Analysis detail::parse_pe_metadata(const std::vector<std::uint8_t>& bytes,
                                   const AnalysisContext* chain_options) {
-    const Reader reader(bytes);
-    reader.require(0, 64, "DOS header");
-    if (reader.u16(0) != 0x5a4d) {
-        throw ParseError("Missing MZ DOS signature");
+    pesign_image::SectionOverlap overlap;
+    pesign_image::HashLayout layout;
+    try {
+        layout = pesign_image::hash_layout<ParseError>(bytes.data(), bytes.size(), &overlap);
+    } catch (const ParseError& error) {
+        throw ParseError(error.what(), "pe_layout_malformed");
     }
-
+    const pesign_image::Layout<ParseError> reader(bytes.data(), bytes.size());
     const std::size_t pe_offset = reader.u32(0x3c);
-    if (pe_offset < 64) {
-        throw ParseError("PE header overlaps the DOS header");
-    }
-    reader.require(pe_offset, 24, "PE signature and COFF header");
-    if (reader.u32(pe_offset) != 0x00004550) {
-        throw ParseError("Missing PE signature");
-    }
-
     Analysis result;
     result.machine = reader.u16(pe_offset + 4);
-    const std::size_t section_count = reader.u16(pe_offset + 6);
-    const std::size_t optional_size = reader.u16(pe_offset + 20);
-    const std::size_t optional_offset = pe_offset + 24;
-    reader.require(optional_offset, optional_size, "optional header");
-    if (optional_size < 2) {
-        throw ParseError("Missing PE optional-header magic");
+    result.pe_format = reader.u16(pe_offset + 24) == 0x10b ? "PE32" : "PE32+";
+    if (overlap.end) {
+        Issue issue;
+        issue.code = "pe_section_raw_overlap";
+        issue.first_section_index = static_cast<int>(overlap.first);
+        issue.second_section_index = static_cast<int>(overlap.second);
+        issue.overlap_start = overlap.start;
+        issue.overlap_end = overlap.end;
+        result.issues.push_back(issue);
+        result.status = "malformed";
+        result.errors.push_back("Overlapping PE sections; signature evidence only");
     }
 
-    std::size_t directory_offset = 0;
-    switch (reader.u16(optional_offset)) {
-    case 0x010b:
-        result.pe_format = "PE32";
-        directory_offset = 96;
-        break;
-    case 0x020b:
-        result.pe_format = "PE32+";
-        directory_offset = 112;
-        break;
-    default:
-        throw ParseError("Unsupported PE optional-header magic");
-    }
-    if (optional_size < directory_offset) {
-        throw ParseError("Truncated PE optional-header fields");
-    }
-
-    const std::size_t directory_count = reader.u32(optional_offset + directory_offset - 4);
-    // Division avoids overflowing for an attacker-controlled directory count.
-    if (directory_count > (optional_size - directory_offset) / 8) {
-        throw ParseError("Data-directory count exceeds the optional-header size");
-    }
-
-    const std::size_t sections_offset = optional_offset + optional_size;
-    reader.require(sections_offset, section_count * 40, "section headers");
-    const std::size_t headers_end = sections_offset + section_count * 40;
-    std::vector<std::pair<std::size_t, std::size_t>> raw_sections;
-    raw_sections.reserve(section_count);
-    for (std::size_t index = 0; index < section_count; ++index) {
-        const std::size_t section_offset = sections_offset + index * 40;
-        const std::size_t raw_size = reader.u32(section_offset + 16);
-        const std::size_t raw_offset = reader.u32(section_offset + 20);
-        if (raw_size == 0) {
-            continue; // Uninitialized sections have no bytes in the file.
-        }
-        reader.require(raw_offset, raw_size, "section raw data");
-        if (raw_offset < headers_end) {
-            throw ParseError("Section raw data overlaps PE headers");
-        }
-        raw_sections.emplace_back(raw_offset, raw_offset + raw_size);
-    }
-
-    // A short directory array is legal, and has no embedded signature entry.
-    if (directory_count <= 4) {
-        return result;
-    }
-
-    const std::size_t security_directory = optional_offset + directory_offset + 4 * 8;
-    const std::size_t table_offset = reader.u32(security_directory);
-    const std::size_t table_size = reader.u32(security_directory + 4);
+    const auto table_offset = layout.certificate_offset;
+    const auto table_size = layout.certificate_size;
     result.certificate_table_offset = table_offset;
     result.certificate_table_size = static_cast<std::uint32_t>(table_size);
-    if (table_offset == 0 && table_size == 0) {
+    if (!table_size) return result;
+    if (table_size > max_table_bytes) {
+        limit_exceeded(result, "Certificate table exceeds 8 MiB");
         return result;
     }
-    if (table_offset == 0 || table_size == 0) {
-        throw ParseError("Certificate-table offset and size must both be nonzero");
-    }
-    if ((table_offset & 7U) != 0) {
-        throw ParseError("Certificate table is not aligned to 8 bytes");
-    }
-    // Unlike other directories, the security-directory address is a file offset.
-    reader.require(table_offset, table_size, "certificate table");
     const std::size_t table_end = table_offset + table_size;
-    if (table_offset < headers_end) {
-        throw ParseError("Certificate table overlaps PE headers");
-    }
-    for (const auto& section : raw_sections) {
-        if (table_offset < section.second && table_end > section.first) {
-            throw ParseError("Certificate table overlaps section raw data");
-        }
-    }
-
+    const auto bad_record = [&](const char* reason) {
+        if (result.signatures.empty()) throw ParseError(reason, "pe_certificate_table_malformed");
+        result.status = "malformed";
+        result.errors.push_back(reason);
+        Issue issue;
+        issue.code = "pe_certificate_table_malformed";
+        issue.reason = reason;
+        result.issues.push_back(issue);
+    };
+    std::size_t remaining_input = 2 * max_table_bytes;
     std::size_t cursor = table_offset;
     while (cursor < table_end) {
         if (result.certificate_records.size() >= max_certificate_records) {
-            throw ParseError("Certificate table exceeds the 4096-record safety limit");
+            if (result.signatures.empty())
+                throw ParseError("Certificate table exceeds 32 records", "signature_limit_exceeded");
+            limit_exceeded(result, "Certificate table exceeds 32 records");
+            break;
         }
         if (table_end - cursor < 8) {
-            throw ParseError("Truncated WIN_CERTIFICATE header");
+            bad_record("Truncated WIN_CERTIFICATE header");
+            break;
         }
         const std::size_t length = reader.u32(cursor);
         if (length < 8) {
-            throw ParseError("WIN_CERTIFICATE length is smaller than its header");
+            bad_record("WIN_CERTIFICATE length is smaller than its header");
+            break;
         }
         if (length > table_end - cursor) {
-            throw ParseError("WIN_CERTIFICATE extends beyond the certificate table");
+            bad_record("WIN_CERTIFICATE extends beyond the certificate table");
+            break;
         }
         // Round using the remaining length, without length + 7 overflow.
         const std::size_t padding = (8 - (length & 7U)) & 7U;
         if (padding > table_end - cursor - length) {
-            throw ParseError("WIN_CERTIFICATE alignment padding exceeds the certificate table");
+            bad_record("WIN_CERTIFICATE alignment padding exceeds the certificate table");
+            break;
         }
         if (!std::all_of(bytes.begin() + static_cast<std::ptrdiff_t>(cursor + length),
                          bytes.begin() + static_cast<std::ptrdiff_t>(cursor + length + padding),
                          [](std::uint8_t byte) { return byte == 0; })) {
-            throw ParseError("WIN_CERTIFICATE alignment padding is not zero");
+            bad_record("WIN_CERTIFICATE alignment padding is not zero");
+            break;
         }
 
         CertificateRecord record;
@@ -190,9 +117,17 @@ Analysis detail::parse_pe_metadata(const std::vector<std::uint8_t>& bytes,
             result.warnings.push_back(record_label(index) + " has unknown revision " +
                                       hex16(record.revision));
         }
-        if (record.type == 0x0002) {
-            detail::parse_pkcs7(bytes.data() + cursor + 8, length - 8, index, result, chain_options);
-        } else {
+        if (record.type != 2 || (record.revision != 0x0100 && record.revision != 0x0200)) {
+            Issue issue;
+            issue.code = "pe_certificate_table_incomplete";
+            issue.status = "unsupported";
+            issue.reason = record_label(index);
+            result.issues.push_back(issue);
+            if (result.status == "not_checked") result.status = "unsupported";
+        }
+        if (record.type == 2 && (record.revision == 0x0100 || record.revision == 0x0200)) {
+            detail::parse_pkcs7(bytes.data() + cursor + 8, length - 8, index, result, chain_options, &remaining_input);
+        } else if (record.type != 2) {
             result.warnings.push_back(record_label(index) + " has unsupported type " +
                                       hex16(record.type) + "; payload was not parsed");
         }
@@ -202,7 +137,12 @@ Analysis detail::parse_pe_metadata(const std::vector<std::uint8_t>& bytes,
 }
 
 Analysis analyze_bytes(const std::vector<std::uint8_t>& bytes) {
-    return detail::parse_pe_metadata(bytes, nullptr);
+    detail::AnalysisContext options(Options{});
+    Analysis result;
+    if (!detail::analyze_subject(bytes, {}, options, result, false, false))
+        result = detail::parse_pe_metadata(bytes, nullptr);
+    detail::summarize(result, false);
+    return result;
 }
 
 namespace detail {

@@ -11,7 +11,8 @@
 
 namespace pesign::detail {
 void compute_image_digests(const std::vector<std::uint8_t>& bytes,
-                          const std::vector<std::string>& algorithms, ImageDigests& output) {
+                          const std::vector<std::string>& algorithms, ImageDigests& output,
+                          bool allow_overlap) {
     using Context = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
     std::map<std::string, Context> active;
     for (const auto& oid : algorithms) {
@@ -28,7 +29,9 @@ void compute_image_digests(const std::vector<std::uint8_t>& bytes,
         active.emplace(oid, std::move(context));
     }
     if (active.empty()) return;
-    const auto layout = pesign_image::hash_layout<ParseError>(bytes.data(), bytes.size());
+    pesign_image::SectionOverlap evidence;
+    const auto layout = pesign_image::hash_layout<ParseError>(
+        bytes.data(), bytes.size(), allow_overlap ? &evidence : nullptr);
     for (const auto& range : layout.ranges) {
         for (std::size_t pos = range.first; pos < range.second; ) {
             const auto length = (std::min)(range.second - pos, std::size_t(65536));

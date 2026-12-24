@@ -72,6 +72,13 @@ std::string algorithm(const Algorithm& a) {
 std::string certificate(const Certificate& c) {
     return "{\"version\":" + std::to_string(c.version)
         + ",\"subject\":" + quote(c.subject) + ",\"issuer\":" + quote(c.issuer)
+        + ",\"commonName\":" + quote(c.common_name)
+        + ",\"issuerCommonName\":" + quote(c.issuer_common_name)
+        + ",\"country\":" + quote(c.country)
+        + ",\"locality\":" + quote(c.locality)
+        + ",\"organization\":" + quote(c.organization)
+        + ",\"email\":" + quote(c.email)
+        + ",\"fullName\":" + quote(c.full_name)
         + ",\"serial\":" + quote(c.serial)
         + ",\"sha1Thumbprint\":" + quote(c.sha1_thumbprint)
         + ",\"sha256Thumbprint\":" + quote(c.sha256_thumbprint)
@@ -91,6 +98,9 @@ std::string timestamp(const Timestamp& t) {
 
 std::string verification(const Verification& v) {
     return "{\"contentDigest\":" + quote(v.content_digest)
+        + ",\"signedContent\":" + quote(v.signed_content)
+        + ",\"signatureValue\":" + quote(v.signature_value)
+        + ",\"certificateChainError\":" + quote(v.certificate_chain_error)
         + ",\"cmsSignature\":" + quote(v.cms_signature)
         + ",\"certificateChain\":" + quote(v.certificate_chain)
         + ",\"timestamp\":" + quote(v.timestamp)
@@ -114,6 +124,11 @@ std::string signer(const Signer& s) {
         + ",\"signatureAlgorithm\":" + algorithm(s.signature_algorithm)
         + ",\"issuer\":" + quote(s.issuer) + ",\"serial\":" + quote(s.serial)
         + ",\"signingTime\":" + quote(s.signing_time)
+        + ",\"timestampPresent\":" + (s.timestamp_present ? "true" : "false")
+        + ",\"commonName\":" + quote(s.common_name)
+        + ",\"issuerCommonName\":" + quote(s.issuer_common_name)
+        + ",\"certificateSha1\":" + quote(s.certificate_sha1)
+        + ",\"certificateSha256\":" + quote(s.certificate_sha256)
         + ",\"certificateIndex\":" + std::to_string(s.certificate_index)
         + ",\"timestamps\":" + array(s.timestamps, timestamp)
         + ",\"certificateChain\":" + certificate_chain(s.certificate_chain)
@@ -127,10 +142,27 @@ std::string signature(const Signature& s) {
         + ",\"version\":" + std::to_string(s.version)
         + ",\"contentType\":" + quote(s.content_type)
         + ",\"digestAlgorithm\":" + algorithm(s.digest_algorithm)
+        + ",\"status\":" + quote(s.status)
+        + ",\"computedDigest\":" + quote(s.computed_digest)
         + ",\"embeddedDigest\":" + quote(s.embedded_digest)
         + ",\"certificates\":" + array(s.certificates, certificate)
         + ",\"signers\":" + array(s.signers, signer)
         + ",\"verification\":" + verification(s.verification) + "}";
+}
+
+std::string issue(const Issue& i) {
+    std::string out = "{\"code\":" + quote(i.code);
+    if (!i.status.empty()) out += ",\"status\":" + quote(i.status);
+    if (!i.reason.empty()) out += ",\"reason\":" + quote(i.reason);
+    if (i.signature_index >= 0) out += ",\"signatureIndex\":" + std::to_string(i.signature_index);
+    if (i.signer_index >= 0) out += ",\"signerIndex\":" + std::to_string(i.signer_index);
+    if (i.first_section_index >= 0) {
+        out += ",\"firstSectionIndex\":" + std::to_string(i.first_section_index)
+             + ",\"secondSectionIndex\":" + std::to_string(i.second_section_index)
+             + ",\"overlapStart\":" + std::to_string(i.overlap_start)
+             + ",\"overlapEnd\":" + std::to_string(i.overlap_end);
+    }
+    return out + "}";
 }
 
 std::string record(const CertificateRecord& r) {
@@ -159,6 +191,12 @@ std::string to_json(const Analysis& a) {
     return "{\"schemaVersion\":2,\"toolVersion\":" + quote(version)
         + ",\"file\":" + quote(a.file) + ",\"peFormat\":" + quote(a.pe_format)
         + ",\"machine\":" + std::to_string(a.machine)
+        + ",\"subject\":" + quote(a.subject)
+        + ",\"signedScope\":" + quote(a.signed_scope)
+        + ",\"status\":" + quote(a.status)
+        + ",\"trust\":" + quote(a.trust)
+        + ",\"authentihashSha256\":" + (a.authentihash_sha256.empty() ? "null" : quote(a.authentihash_sha256))
+        + ",\"issues\":" + array(a.issues, issue)
         + ",\"signatureType\":" + quote(a.signature_type)
         + ",\"catalogFile\":" + quote(a.catalog_file)
         + ",\"verification\":" + quote(a.verification.overall)
@@ -176,6 +214,8 @@ std::string to_text(const Analysis& a) {
     std::ostringstream out;
     out << "file: " << a.file << "\npeFormat: " << a.pe_format
         << "\nmachine: 0x" << std::hex << a.machine << std::dec
+        << "\nsubject: " << a.subject << "\nstatus: " << a.status << "\ntrust: " << a.trust
+        << "\nsignedScope: " << a.signed_scope << "\nauthentihashSha256: " << a.authentihash_sha256
         << "\nsignatureType: " << (a.signature_type)
         << "\ncatalogFile: " << a.catalog_file
         << "\nverification: " << a.verification.overall << "\nparseStatus: "
@@ -185,6 +225,7 @@ std::string to_text(const Analysis& a) {
         out << "\n[Signature " << i << "] record=" << s.certificate_record
             << " parent=" << s.parent_signature << " parentSigner=" << s.parent_signer
             << "\ncontentType: " << s.content_type
+            << "\nstatus: " << s.status << "\ncomputedDigest: " << s.computed_digest
             << "\nversion: " << s.version << '\n';
         if (s.content_type != "1.3.6.1.4.1.311.10.1") {
             out << "imageDigestAlgorithm: " << s.digest_algorithm.name
@@ -200,10 +241,17 @@ std::string to_text(const Analysis& a) {
                 << " (" << signer.digest_algorithm.oid << ")"
                 << "\n    signatureAlgorithm: " << signer.signature_algorithm.name
                 << " (" << signer.signature_algorithm.oid << ")"
+                << "\n    commonName: " << signer.common_name
+                << "\n    issuerCommonName: " << signer.issuer_common_name
+                << "\n    certificateSha1: " << signer.certificate_sha1
+                << "\n    certificateSha256: " << signer.certificate_sha256
+                << "\n    timestampPresent: " << (signer.timestamp_present ? "true" : "false")
                 << "\n    signingTime (claimed): " << signer.signing_time << '\n';
             if (signer.verification.overall != "not_performed") {
                 const auto& v = signer.verification;
                 out << "    verification.contentDigest: " << v.content_digest
+                    << "\n    verification.signedContent: " << v.signed_content
+                    << "\n    verification.signatureValue: " << v.signature_value
                     << "\n    verification.cmsSignature: " << v.cms_signature
                     << "\n    verification.certificateChain: " << v.certificate_chain
                     << "\n    verification.timestamp: " << v.timestamp
@@ -232,6 +280,7 @@ std::string to_text(const Analysis& a) {
             certificate_text(out, s.certificates[j], "    ");
         }
     }
+    for (const auto& item : a.issues) out << "issue: " << issue(item) << '\n';
     for (const auto& warning : a.warnings) out << "warning: " << warning << '\n';
     for (const auto& error : a.errors) out << "error: " << error << '\n';
     return out.str();

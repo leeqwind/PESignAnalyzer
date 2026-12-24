@@ -1,0 +1,87 @@
+#include "internal.h"
+
+namespace pesign::detail {
+
+std::string hex_bytes(const std::vector<std::uint8_t>& bytes) {
+    static constexpr char digits[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(bytes.size() * 2);
+    for (auto byte : bytes) {
+        out.push_back(digits[byte >> 4]);
+        out.push_back(digits[byte & 15]);
+    }
+    return out;
+}
+
+void limit_exceeded(Analysis& result, const std::string& message) {
+    if (result.status == "resource_exhausted") return;
+    if (result.status != "malformed") result.status = "resource_exhausted";
+    result.errors.push_back(message);
+    Issue issue;
+    issue.code = "signature_limit_exceeded";
+    issue.status = "resource_exhausted";
+    issue.reason = message;
+    result.issues.push_back(issue);
+}
+
+void summarize(Analysis& result, bool verify) {
+    if (result.signatures.empty()) {
+        if (result.status == "not_checked")
+            result.status = result.errors.empty() ? "unsigned" : "malformed";
+        if (verify && result.status != "unsigned") result.verification.overall = "invalid";
+        return;
+    }
+    if (!verify) return;
+    result.verification = result.signatures.front().verification;
+    bool any_valid = false, any_trusted = false, any_untrusted = false;
+    bool invalid = !result.errors.empty() || result.status != "not_checked";
+    bool indeterminate = false;
+    for (std::size_t i = 0; i < result.signatures.size(); ++i) {
+        auto& signature = result.signatures[i];
+        const auto issue = [&](const std::string& code, const std::string& status,
+                               int signer = -1, const std::string& reason = {}) {
+            Issue entry;
+            entry.code = code;
+            entry.status = status;
+            entry.reason = reason;
+            entry.signature_index = static_cast<int>(i);
+            entry.signer_index = signer;
+            result.issues.push_back(entry);
+        };
+        const auto& image = signature.verification.content_digest;
+        if (image == "invalid") issue("image_digest_mismatch", image);
+        else if (image != "valid") issue("signature_verification_incomplete", image);
+        bool intact = false;
+        if (signature.signers.empty()) {
+            issue("signature_malformed", "malformed");
+            invalid = true;
+        }
+        for (std::size_t j = 0; j < signature.signers.size(); ++j) {
+            const int index = static_cast<int>(j);
+            const auto& v = signature.signers[j].verification;
+            if (v.signed_content != "valid") issue("signed_content_failure", v.signed_content, index);
+            if (v.signature_value != "valid") issue("signature_value_failure", v.signature_value, index);
+            if (v.certificate_chain == "trusted") any_trusted = true;
+            else if (v.certificate_chain != "not_checked") {
+                any_untrusted = true;
+                issue("certificate_chain_untrusted", v.certificate_chain, index, v.certificate_chain_error);
+            } else if (!v.certificate_chain_error.empty()) {
+                issue("certificate_chain_not_checked", v.certificate_chain, index, v.certificate_chain_error);
+            }
+            if (v.revocation == "revoked") issue("certificate_revoked", v.revocation, index);
+            intact |= v.content_digest == "valid" && v.signed_content == "valid" && v.signature_value == "valid";
+            if (v.overall == "indeterminate") indeterminate = true;
+            else if (v.overall != "valid") invalid = true;
+        }
+        signature.status = intact ? "valid" : signature.signers.empty() ? "malformed" :
+            image == "error" ? "malformed" : image == "unsupported" ? "unsupported" : "invalid";
+        any_valid |= intact;
+    }
+    if (result.status == "not_checked")
+        result.status = any_valid ? "valid" : result.signatures.front().status;
+    result.trust = any_trusted ? "trusted" : any_untrusted ? "untrusted" : "not_checked";
+    // Never combine independent integrity and chain findings into a trust decision.
+    result.verification.overall = invalid ? "invalid" : indeterminate ? "indeterminate" : "valid";
+}
+
+} // namespace pesign::detail

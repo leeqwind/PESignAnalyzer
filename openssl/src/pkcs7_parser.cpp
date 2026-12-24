@@ -30,11 +30,6 @@ constexpr const char* nested_signature_oid = "1.3.6.1.4.1.311.2.4.1";
 constexpr const char* rfc3161_oid = "1.3.6.1.4.1.311.3.3.1";
 constexpr const char* standard_timestamp_oid = "1.2.840.113549.1.9.16.2.14";
 constexpr std::size_t max_pkcs7_size = 64u * 1024u * 1024u;
-constexpr std::size_t max_signatures = 64;
-constexpr unsigned max_depth = 8;
-constexpr int max_signers = 128;
-constexpr int max_certificates = 512;
-constexpr int max_attributes = 4096;
 constexpr int max_timestamps = 64;
 constexpr std::size_t max_crl_uris = 64;
 constexpr std::size_t max_field_size = 4096;
@@ -165,6 +160,20 @@ std::string distinguished_name(const X509_NAME* name) {
         ? std::string(data, static_cast<std::size_t>(size)) : std::string();
 }
 
+std::string name_field(const X509_NAME* name, int nid) {
+    const int index = name ? X509_NAME_get_index_by_NID(name, nid, -1) : -1;
+    if (index < 0) return {};
+    const auto* value = X509_NAME_ENTRY_get_data(X509_NAME_get_entry(name, index));
+    if (!value || string_bytes(value).size > max_field_size) return {};
+    unsigned char* bytes = nullptr;
+    const int size = ASN1_STRING_to_UTF8(&bytes, value);
+    std::string text;
+    if (size > 0 && static_cast<std::size_t>(size) <= max_field_size)
+        text.assign(reinterpret_cast<char*>(bytes), static_cast<std::size_t>(size));
+    OPENSSL_free(bytes);
+    return text;
+}
+
 std::string time_string(const ASN1_TIME* value) {
     if (!value || string_bytes(value).size > max_field_size) return {};
     std::tm time{};
@@ -237,7 +246,8 @@ std::size_t algorithm_cost(const Algorithm& value) {
 
 std::size_t certificate_cost(const Certificate& value) {
     std::size_t cost = 512;
-    for (const auto* text : {&value.subject, &value.issuer, &value.serial,
+    for (const auto* text : {&value.subject, &value.issuer, &value.serial, &value.common_name, &value.issuer_common_name,
+             &value.country, &value.locality, &value.organization, &value.email, &value.full_name,
              &value.sha1_thumbprint, &value.sha256_thumbprint, &value.not_before, &value.not_after})
         cost = add_cost(cost, text_cost(*text));
     cost = add_cost(cost, algorithm_cost(value.signature_algorithm));
@@ -261,7 +271,8 @@ std::size_t timestamp_cost(const Timestamp& value) {
 
 std::size_t signer_header_cost(const Signer& value) {
     std::size_t cost = 256;
-    for (const auto* text : {&value.issuer, &value.serial, &value.signing_time})
+    for (const auto* text : {&value.issuer, &value.serial, &value.signing_time, &value.common_name,
+             &value.issuer_common_name, &value.certificate_sha1, &value.certificate_sha256})
         cost = add_cost(cost, text_cost(*text));
     cost = add_cost(cost, algorithm_cost(value.digest_algorithm));
     return add_cost(cost, algorithm_cost(value.signature_algorithm));
@@ -303,7 +314,7 @@ public:
     bool charge(std::size_t cost, Analysis& result, const std::string& context) {
         if (exhausted_) return false;
         if (cost > remaining_) {
-            error(result, context, "metadata output exceeds the limit of 16 MiB; remaining metadata omitted");
+            limit_exceeded(result, context + ": metadata output exceeds the limit of 16 MiB; remaining metadata omitted");
             exhausted_ = true;
             return false;
         }
@@ -312,6 +323,7 @@ public:
     }
 
     bool active() const { return !exhausted_; }
+    std::size_t remaining_input = 2 * max_table_bytes;
 
 private:
     std::size_t remaining_ = 0;
@@ -328,9 +340,19 @@ Algorithm metadata_algorithm(const X509_ALGOR* value, Analysis& result,
 
 Certificate certificate(X509* x509, Analysis& analysis, const std::string& context) {
     Certificate result;
-    const long version = X509_get_version(x509);
-    result.version = version >= 0 && version < INT_MAX ? static_cast<int>(version + 1) : 0;
-    result.subject = distinguished_name(X509_get_subject_name(x509));
+    const long x509_version = X509_get_version(x509);
+    result.version = x509_version >= 0 && x509_version < INT_MAX ? static_cast<int>(x509_version + 1) : 0;
+    const auto* subject = X509_get_subject_name(x509);
+    result.subject = distinguished_name(subject);
+    result.common_name = name_field(subject, NID_commonName);
+    result.issuer_common_name = name_field(X509_get_issuer_name(x509), NID_commonName);
+    result.country = name_field(subject, NID_countryName);
+    result.locality = name_field(subject, NID_localityName);
+    result.organization = name_field(subject, NID_organizationName);
+    result.email = name_field(subject, NID_pkcs9_emailAddress);
+    result.full_name = name_field(subject, NID_givenName);
+    const auto surname = name_field(subject, NID_surname);
+    if (!surname.empty()) result.full_name += (result.full_name.empty() ? "" : " ") + surname;
     result.issuer = distinguished_name(X509_get_issuer_name(x509));
     result.serial = serial_number(X509_get0_serialNumber(x509));
     if (result.subject.empty() && X509_NAME_entry_count(X509_get_subject_name(x509)) > 0)
@@ -393,7 +415,7 @@ std::vector<Certificate> certificates(STACK_OF(X509)* bag, Analysis& result,
     std::vector<Certificate> output;
     const int count = bag ? sk_X509_num(bag) : 0;
     if (count > max_certificates)
-        error(result, context, "certificate bag exceeds the limit of 512 certificates");
+        limit_exceeded(result, context + ": certificate bag exceeds 64 certificates");
     for (int i = 0; i < std::min(count, max_certificates); ++i) {
         if (!budget.active()) break;
         X509* value = sk_X509_value(bag, i);
@@ -437,7 +459,7 @@ const ASN1_TYPE* single_signed_attribute(PKCS7_SIGNER_INFO* signer, int nid,
                                          const std::string& context) {
     const int count = signer && signer->auth_attr ? sk_X509_ATTRIBUTE_num(signer->auth_attr) : 0;
     if (count > max_attributes) {
-        error(result, context, "too many signed attributes (limit 4096)");
+        limit_exceeded(result, context + ": too many signed attributes (limit 128)");
         return nullptr;
     }
     X509_ATTRIBUTE* match = nullptr;
@@ -479,7 +501,7 @@ bool attribute_bytes(const ASN1_TYPE* value, Bytes& bytes) {
     return bytes.data && bytes.size;
 }
 
-Handle<PKCS7, PKCS7_free> decode_pkcs7(Bytes bytes, Analysis& result,
+Handle<PKCS7, PKCS7_free> decode_pkcs7(Bytes bytes, bool nested, Analysis& result,
                                      const std::string& context) {
     Handle<PKCS7, PKCS7_free> output(nullptr, PKCS7_free);
     if (!bytes.data || !bytes.size || bytes.size > max_pkcs7_size || bytes.size > LONG_MAX) {
@@ -493,8 +515,9 @@ Handle<PKCS7, PKCS7_free> decode_pkcs7(Bytes bytes, Analysis& result,
         error(result, context, "cannot decode PKCS#7: " + openssl_error());
         return output;
     }
-    if (!only_zero_tail(cursor, bytes.data + bytes.size)) {
-        error(result, context, "nonzero data after PKCS#7 encoding");
+    const auto padding = static_cast<std::size_t>(bytes.data + bytes.size - cursor);
+    if (padding > (nested ? 0u : 7u) || !only_zero_tail(cursor, bytes.data + bytes.size)) {
+        error(result, context, "invalid padding after PKCS#7 encoding");
         output.reset();
     }
     if (output && (!PKCS7_type_is_signed(output.get()) || !output->d.sign)) {
@@ -513,7 +536,8 @@ void indirect_digest(PKCS7* content, Signature& signature, Analysis& result,
     signature.content_type = object_oid(content->type);
     // Catalog SignedData contains a CTL with member digests, rather than a
     // single SpcIndirectDataContent image digest. Verification handles the CTL.
-    if (signature.content_type == catalog_ctl_oid) return;
+    if (signature.content_type == catalog_ctl_oid ||
+        (result.subject == "remote_desktop" && PKCS7_type_is_data(content))) return;
     if (signature.content_type != indirect_data_oid) {
         warning(result, context, "content type is not Authenticode SpcIndirectDataContent: " +
                 signature.content_type);
@@ -561,8 +585,14 @@ void indirect_digest(PKCS7* content, Signature& signature, Analysis& result,
         ERR_clear_error();
         return;
     }
-    if (object_oid(data_oid.get()) != pe_image_data_oid) {
-        warning(result, context, "SpcIndirectDataContent does not describe PE image data");
+    int parameters = V_ASN1_UNDEF;
+    X509_ALGOR_get0(nullptr, &parameters, nullptr, parsed_algorithm.get());
+    if (parameters != V_ASN1_UNDEF && parameters != V_ASN1_NULL) {
+        error(result, context, "Invalid image digest algorithm parameters");
+        return;
+    }
+    if ((result.subject == "pe") != (object_oid(data_oid.get()) == pe_image_data_oid)) {
+        warning(result, context, "SpcIndirectDataContent does not match the input format");
         return;
     }
     signature.digest_algorithm = metadata_algorithm(parsed_algorithm.get(), result, context);
@@ -696,7 +726,7 @@ void unsigned_attributes(PKCS7_SIGNER_INFO* signer, STACK_OF(X509)* bag,
                          std::vector<NestedSignature>& nested, Analysis& result,
                          const std::string& context) {
     const int count = signer->unauth_attr ? sk_X509_ATTRIBUTE_num(signer->unauth_attr) : 0;
-    if (count > max_attributes) error(result, context, "too many unsigned attributes (limit 4096)");
+    if (count > max_attributes) limit_exceeded(result, context + ": too many unsigned attributes (limit 128)");
     int value_count = 0;
     for (int i = 0; i < std::min(count, max_attributes); ++i) {
         if (!budget.active()) return;
@@ -707,11 +737,12 @@ void unsigned_attributes(PKCS7_SIGNER_INFO* signer, STACK_OF(X509)* bag,
         const bool is_pkcs9 = oid == "1.2.840.113549.1.9.6";
         const bool is_rfc3161 = oid == rfc3161_oid || oid == standard_timestamp_oid;
         if (!is_nested && !is_pkcs9 && !is_rfc3161) continue;
+        if ((is_pkcs9 || is_rfc3161) && X509_ATTRIBUTE_count(attr) > 0) output.timestamp_present = true;
         const int values = X509_ATTRIBUTE_count(attr);
         if (values <= 0) error(result, context, "signature or timestamp attribute has no values");
         for (int j = 0; j < values; ++j) {
             if (++value_count > max_attributes) {
-                error(result, context, "too many signature or timestamp attribute values (limit 4096)");
+                limit_exceeded(result, context + ": too many signature or timestamp attribute values (limit 128)");
                 return;
             }
             Bytes bytes;
@@ -721,7 +752,7 @@ void unsigned_attributes(PKCS7_SIGNER_INFO* signer, STACK_OF(X509)* bag,
             }
             if (is_nested) {
                 if (nested.size() >= max_signatures) {
-                    error(result, context, "too many nested signature values (limit 64)");
+                    limit_exceeded(result, context + ": too many nested signature values (limit 16)");
                     return;
                 }
                 nested.push_back({bytes, signer_index});
@@ -754,15 +785,26 @@ void parse_signature(Bytes bytes, std::size_t record, int parent, int parent_sig
         (parent >= 0 ? ", nested under signature " + std::to_string(parent) : std::string());
     if (!budget.active()) return;
     if (depth > max_depth) {
-        error(result, context, "nested signature depth exceeds the limit of 8");
+        limit_exceeded(result, context + ": nested signature depth exceeds the limit of 4");
         return;
     }
     if (result.signatures.size() >= max_signatures) {
-        error(result, context, "signature count exceeds the limit of 64");
+        limit_exceeded(result, context + ": signature count exceeds the limit of 16");
         return;
     }
-    auto p7 = decode_pkcs7(bytes, result, context);
-    if (!p7) return;
+    if (bytes.size > budget.remaining_input) {
+        limit_exceeded(result, context + ": aggregate signature input exceeds 16 MiB");
+        return;
+    }
+    budget.remaining_input -= bytes.size;
+    auto p7 = decode_pkcs7(bytes, parent >= 0, result, context);
+    if (!p7) {
+        Issue issue;
+        issue.code = "signature_malformed";
+        issue.reason = context;
+        result.issues.push_back(issue);
+        return;
+    }
     Signature signature;
     signature.certificate_record = record;
     signature.parent_signature = parent;
@@ -776,7 +818,7 @@ void parse_signature(Bytes bytes, std::size_t record, int parent, int parent_sig
     STACK_OF(PKCS7_SIGNER_INFO)* signers = PKCS7_get_signer_info(p7.get());
     const int count = signers ? sk_PKCS7_SIGNER_INFO_num(signers) : 0;
     if (count == 0) error(result, context, "SignedData has no signers");
-    if (count > max_signers) error(result, context, "signer count exceeds the limit of 128");
+    if (count > max_signers) limit_exceeded(result, context + ": signer count exceeds the limit of 8");
     for (int i = 0; i < std::min(count, max_signers); ++i) {
         if (!budget.active()) break;
         PKCS7_SIGNER_INFO* signer = sk_PKCS7_SIGNER_INFO_value(signers, i);
@@ -799,6 +841,14 @@ void parse_signature(Bytes bytes, std::size_t record, int parent, int parent_sig
         }
         output.signing_time = signing_time(signer, result, signer_context);
         output.certificate_index = match_certificate(signer, p7->d.sign->cert, result, signer_context);
+        if (output.certificate_index >= 0 &&
+            static_cast<std::size_t>(output.certificate_index) < signature.certificates.size()) {
+            const auto& leaf = signature.certificates[static_cast<std::size_t>(output.certificate_index)];
+            output.common_name = leaf.common_name;
+            output.issuer_common_name = leaf.issuer_common_name;
+            output.certificate_sha1 = leaf.sha1_thumbprint;
+            output.certificate_sha256 = leaf.sha256_thumbprint;
+        } else output.certificate_index = -1;
         if (!budget.charge(signer_header_cost(output), result, signer_context)) break;
         unsigned_attributes(signer, p7->d.sign->cert, signature.certificates, budget,
                             output, i, nested, result, signer_context);
@@ -829,9 +879,13 @@ Certificate certificate_metadata(X509* value) {
 }
 
 void parse_pkcs7(const std::uint8_t* data, std::size_t size,
-                 std::size_t certificate_record, Analysis& result, const AnalysisContext* chain_options) {
+                 std::size_t certificate_record, Analysis& result, const AnalysisContext* chain_options,
+                 std::size_t* remaining_input) {
     MetadataBudget budget(result);
+    if (remaining_input) budget.remaining_input = *remaining_input;
+    else if (size > max_table_bytes) budget.remaining_input = size + max_table_bytes; // External catalog.
     parse_signature({data, size}, certificate_record, -1, -1, 0, result, budget, chain_options);
+    if (remaining_input) *remaining_input = budget.remaining_input;
     if (!result.signatures.empty() && result.signature_type == "none") result.signature_type = "embedded";
 }
 

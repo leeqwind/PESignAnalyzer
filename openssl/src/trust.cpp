@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <sstream>
+#include <string_view>
 #include <cstdlib>
 #include <fstream>
 #include <limits>
@@ -973,6 +975,61 @@ struct TrustSources {
     std::vector<std::string> details;
 };
 
+void configure_trust(AnalysisContext& options) {
+    constexpr std::size_t limit = 2u * 1024u * 1024u;
+    if (!options.revoked_certificates.empty()) {
+        options.verify = true;
+        const auto bytes = read_file(options.revoked_certificates, limit);
+        std::istringstream input(std::string(bytes.begin(), bytes.end()));
+        std::string line;
+        while (std::getline(input, line)) {
+            const auto comment = line.find('#');
+            if (comment != std::string::npos) line.resize(comment);
+            const auto start = line.find_first_not_of(" \t\r");
+            if (start == std::string::npos) continue;
+            line = line.substr(start, line.find_last_not_of(" \t\r") - start + 1);
+            if ((line.size() != 40 && line.size() != 64) ||
+                line.find_first_not_of("0123456789ABCDEFabcdef") != std::string::npos)
+                throw ParseError("Expected SHA-1 or SHA-256 certificate fingerprint in revocation list");
+            for (char& c : line) if (c >= 'a' && c <= 'f') c = static_cast<char>(c - 'a' + 'A');
+            options.revoked.insert(line);
+        }
+    }
+    if (options.offline_roots.empty()) return;
+    if (!options.ca_file.empty() || !options.ca_directory.empty() || options.revocation != RevocationMode::none)
+        throw ParseError("Offline roots require exclusive trust anchors and no cache or online retrieval");
+    options.verify = true;
+    options.use_system_roots = false;
+    auto sources = std::make_shared<TrustSources>();
+    if (!sources->store) throw ParseError("Cannot allocate offline trust store");
+    const auto bytes = read_file(options.offline_roots, limit);
+    const std::string pem(bytes.begin(), bytes.end());
+    constexpr std::string_view begin = "-----BEGIN CERTIFICATE-----";
+    constexpr std::string_view end = "-----END CERTIFICATE-----";
+    std::size_t count = 0;
+    std::set<std::string> seen;
+    for (auto pos = pem.find_first_not_of(" \t\r\n"); pos != std::string::npos;) {
+        if (++count > 512 || pem.compare(pos, begin.size(), begin) != 0)
+            throw ParseError("Expected only PEM certificates (maximum 512)");
+        const auto stop = pem.find(end, pos + begin.size());
+        if (stop == std::string::npos || pem.find_first_not_of(
+                "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+/= \t\r\n", pos + begin.size()) != stop)
+            throw ParseError("Invalid PEM certificate body");
+        Handle<BIO, BIO_free_all> bio(BIO_new_mem_buf(pem.data() + pos,
+            static_cast<int>(stop + end.size() - pos)), BIO_free_all);
+        Cert cert(bio ? PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr) : nullptr, X509_free);
+        if (!cert || X509_self_signed(cert.get(), 1) != 1 || X509_check_ca(cert.get()) != 1 ||
+            !(X509_get_key_usage(cert.get()) & KU_KEY_CERT_SIGN))
+            throw ParseError("Offline trust anchors must be self-signed CA certificates");
+        const auto key = certificate_key(cert.get());
+        if (key.empty() || (seen.insert(key).second && X509_STORE_add_cert(sources->store.get(), cert.get()) != 1))
+            throw ParseError("Cannot load offline root certificate");
+        pos = pem.find_first_not_of(" \t\r\n", stop + end.size());
+    }
+    if (seen.empty()) throw ParseError("Empty offline root bundle");
+    options.trust.fill(sources);
+}
+
 static const TrustSources& trust_sources(const AnalysisContext& options, bool timestamp, bool metadata) {
     auto& slot = options.trust[metadata ? 0 : timestamp ? 2 : 1];
     if (!slot) {
@@ -1080,7 +1137,7 @@ ChainResult build_certificate_chain(X509* signer, STACK_OF(X509)* untrusted,
         for (auto* issuer : issuers) {
             if (self(self, issuer)) { complete = true; break; }
         }
-        if (!complete && !search_limit) {
+        if (!complete && !search_limit && options.offline_roots.empty()) {
             // Cached AIA responses are additional local certificate bags. No
             // network or revocation checks are performed during metadata parsing.
             std::vector<Cert> cached;
@@ -1137,9 +1194,13 @@ ChainResult verify_chain(X509* signer, STACK_OF(X509)* untrusted,
     STACK_OF(X509_CRL)* embedded_crls, bool rfc3161) {
     ChainResult result;
     result.revocation = options.revocation == RevocationMode::none ? "not_checked" : "unknown";
-    if (!signer) {
-        result.error_code = X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT;
-        detail(result.details, "Signer certificate is missing");
+    if (!signer || (!options.use_system_roots && options.ca_file.empty() &&
+                    options.ca_directory.empty() && options.offline_roots.empty())) {
+        result.status = "not_checked";
+        if (!signer) {
+            result.error_code = X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT;
+            detail(result.details, "Signer certificate is missing");
+        }
         return result;
     }
     const auto& sources = trust_sources(options, timestamp, false);
@@ -1191,7 +1252,8 @@ ChainResult verify_chain(X509* signer, STACK_OF(X509)* untrusted,
         if (X509_STORE_CTX_init(context.get(), store.get(), signer, candidates.get()) != 1) break;
         auto* parameters = X509_STORE_CTX_get0_param(context.get());
         X509_VERIFY_PARAM_set_time(parameters, check_time);
-        X509_VERIFY_PARAM_set_depth(parameters, static_cast<int>(max_chain_depth));
+        X509_VERIFY_PARAM_set_depth(parameters, options.offline_roots.empty() ? static_cast<int>(max_chain_depth) : 8);
+        if (!options.offline_roots.empty()) X509_VERIFY_PARAM_set_auth_level(parameters, 1);
         X509_VERIFY_PARAM_set_flags(parameters, X509_V_FLAG_TRUSTED_FIRST);
         // The code signing purpose was only added in OpenSSL 3.4. On 3.0,
         // generic chain validation is followed by explicit full-chain EKU/KU checks.
@@ -1199,7 +1261,7 @@ ChainResult verify_chain(X509* signer, STACK_OF(X509)* untrusted,
         X509_STORE_CTX_set_trust(context.get(), timestamp ? X509_TRUST_TSA : X509_TRUST_OBJECT_SIGN);
         trusted = X509_verify_cert(context.get()) == 1;
         result.error_code = X509_STORE_CTX_get_error(context.get());
-        if (trusted) break;
+        if (trusted || !options.offline_roots.empty()) break;
         if (result.error_code != X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT &&
             result.error_code != X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY) break;
         auto* missing = X509_STORE_CTX_get_current_cert(context.get());
@@ -1229,6 +1291,15 @@ ChainResult verify_chain(X509* signer, STACK_OF(X509)* untrusted,
         if (!added) break;
     }
     STACK_OF(X509)* chain = X509_STORE_CTX_get0_chain(context.get());
+    if (trusted && !timestamp && !options.offline_roots.empty() &&
+        (!chain || sk_X509_num(chain) < 2 || X509_check_ca(signer) != 0 ||
+         X509_get_ext_by_NID(signer, NID_ext_key_usage, -1) < 0 ||
+         !(X509_get_extended_key_usage(signer) & XKU_CODE_SIGN) ||
+         !(X509_get_key_usage(signer) & KU_DIGITAL_SIGNATURE))) {
+        trusted = false;
+        result.error_code = X509_V_ERR_INVALID_PURPOSE;
+        detail(result.details, "Offline signer must be a non-CA certificate explicitly permitting code signing");
+    }
     if (chain) {
         for (int index = 0; index < sk_X509_num(chain); ++index) {
             X509* certificate = sk_X509_value(chain, index);

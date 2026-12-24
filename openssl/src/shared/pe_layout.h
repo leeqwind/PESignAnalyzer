@@ -34,8 +34,13 @@ struct HashLayout {
     std::size_t certificate_offset, certificate_size;
 };
 
+struct SectionOverlap {
+    std::size_t first = 0, second = 0, start = 0, end = 0;
+};
+
 template<class Error>
-HashLayout hash_layout(const std::uint8_t* data, std::size_t file_size) {
+HashLayout hash_layout(const std::uint8_t* data, std::size_t file_size,
+                       SectionOverlap* evidence = nullptr) {
     const Layout<Error> layout(data, file_size);
     layout.require(0, 64);
     if (layout.u16(0) != 0x5a4d) throw Error("Missing DOS header while hashing");
@@ -72,7 +77,8 @@ HashLayout hash_layout(const std::uint8_t* data, std::size_t file_size) {
             if (cert_offset < headers || (cert_offset & 7)) throw Error("Invalid certificate offset while hashing");
         }
     }
-    std::vector<std::pair<std::size_t, std::size_t>> sections;
+    typedef std::pair<std::size_t, std::size_t> Extent;
+    std::vector<std::pair<Extent, std::size_t>> sections;
     for (std::size_t i = 0; i < section_count; ++i) {
         const std::size_t size = layout.u32(section_table + i * 40 + 16);
         const std::size_t offset = layout.u32(section_table + i * 40 + 20);
@@ -80,13 +86,26 @@ HashLayout hash_layout(const std::uint8_t* data, std::size_t file_size) {
         layout.require(offset, size);
         if (offset < headers || (cert_size && offset < cert_offset + cert_size && offset + size > cert_offset))
             throw Error("Section overlaps headers or certificate table while hashing");
-        sections.emplace_back(offset, size);
+        sections.emplace_back(Extent(offset, offset + size), i);
     }
     std::sort(sections.begin(), sections.end());
     std::size_t last_end = headers;
-    for (const auto& section : sections) {
-        if (section.first < last_end) throw Error("Overlapping PE sections cannot be hashed safely");
-        last_end = section.first + section.second;
+    std::size_t last_index = 0;
+    for (const auto& item : sections) {
+        const Extent& section = item.first;
+        if (section.first < last_end) {
+            if (!evidence) throw Error("Overlapping PE sections cannot be hashed safely");
+            if (!evidence->end) {
+                evidence->first = last_index;
+                evidence->second = item.second;
+                evidence->start = section.first;
+                evidence->end = (std::min)(last_end, section.second);
+            }
+        }
+        if (section.second > last_end) {
+            last_end = section.second;
+            last_index = item.second;
+        }
     }
     // Authenticate gaps and overlays in file order, excluding only the certificate table.
     if (cert_size && cert_offset < last_end)

@@ -1,15 +1,15 @@
 # PESignAnalyzerOpenSSL
 
-基于 OpenSSL 的跨平台 Windows PE Authenticode 解析和验证库，版本 **0.3.0**。
+基于 OpenSSL 的跨平台 Windows Authenticode 解析和验证库，版本 **0.4.0**。
 使用 C++17、OpenSSL libcrypto 和 libcurl，目标平台为 Windows、Linux、macOS。
-输入为 Windows PE 文件（exe、dll、sys 等），不需要在 Windows 上运行。
+基础构建可分析 PE、CAT 和 WIM/ESD。扩展构建还支持安装包、应用包、脚本和 RDP 文件。
 
 本目录使用独立 CMake 入口，根目录 Windows CryptoAPI 版本保留独立构建方式。
 两套实现的运行包均通过 GitHub Releases 分发；本目录不调用 WinTrust 或 CryptCATAdmin。
 
 ## 功能
 
-| 原 Windows 版本功能 | OpenSSL 版本 |
+| 功能 | OpenSSL 版本 |
 |---|---|
 | PE32 / PE32+、全部 WIN_CERTIFICATE | 有界读取、8 字节对齐 |
 | 多签名者、多记录、嵌套签名 | 解析并逐个验证，保留父签名索引 |
@@ -25,7 +25,8 @@
 | 退出码 | 0 成功、1 无签名、2 参数错误、3 失败、4 无法确定 |
 
 默认解析元数据并离线构建签名者证书链，从签名证书集合、系统证书库、显式 CA 和本地发行者缓存补齐根证书。
-只有启用 --verify、--revocation 或 --strict-timestamps 才执行验证。certificates 是内嵌证书集合；
+启用 --verify、--revocation、--strict-timestamps、--offline-roots 或 --revoked-certificates 时才执行验证。
+certificates 是内嵌证书集合。
 signingTime 和时间戳元数据本身是声明。只有通过签名绑定、TSA 信任和有效期检查的
 时间戳才能决定历史链验证时间，签名者自述的 signingTime 不能恢复过期证书的信任。
 
@@ -34,6 +35,39 @@ signingTime 和时间戳元数据本身是声明。只有通过签名绑定、TS
 依赖 CMake 3.20+、C++17 编译器、OpenSSL 3.0+、libcurl 7.68+ 开发包。
 建议 GCC 9+、Clang 9+、Apple Clang 12+ 或 Visual Studio 2019+。
 Python 3 可选，用于本地 HTTP 测试。
+
+### 扩展格式
+
+CI 和新版本发布构建使用 `-DPESIGN_EXTENDED_FORMATS=ON`。本地默认关闭，
+保留仅依赖 C++、OpenSSL 和 libcurl 的构建方式。启用后另需近期稳定版 Rust 和 Cargo。
+Windows 32 位构建先运行 `rustup target add i686-pc-windows-msvc`。
+
+```sh
+cmake -S openssl -B .build/extended -DPESIGN_EXTENDED_FORMATS=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build .build/extended --config Release --parallel
+ctest --test-dir .build/extended -C Release --output-on-failure
+```
+
+Cargo 按 `formats/Cargo.lock` 构建静态库，首次构建需获取依赖。
+扩展层使用 `psign-core`、`cfb` 和 `zip` 提取格式数据并重算受保护内容。
+PKCS#7、证书链、时间戳与吊销均由同一套 OpenSSL 代码验证。
+用 CMake 目标 `pesign::openssl` 链接时会自动包含扩展库。手动链接安装产物时需同时链接
+`pesign_formats` 和平台运行库。
+
+| 输入 | 报告中的 subject | 验证范围 |
+|---|---|---|
+| PE32 / PE32+ | pe | 内嵌映像摘要或指定目录中的 CTL 成员 |
+| 独立 .cat | catalog | 目录自身的 CTL 和签名。检查特定 PE 的成员关系需用 `--catalog` |
+| WIM / ESD | wim | 208 字节头布局，签名区必须位于文件末尾 |
+| CAB | cab | 单卷 CAB 的 Authenticode 摘要 |
+| MSI / MSP / MST | installer | 安装包流及可选的 MsiDigitalSignatureEx 元数据 |
+| AppX / MSIX 及 bundle | app_package | 明文包、块映射和签名内容。加密包不支持 |
+| PowerShell / WSH | script | 按扩展名识别签名块和编码。无 BOM 脚本使用 Windows-1252 兼容解码匹配时会给出警告 |
+| RDP | remote_desktop | 仅验证 `signedScope` 列出的设置，其他设置可能被修改 |
+
+文件接口自动读取扩展名。内存接口对依赖扩展名的格式需设置
+`Options::filename_hint`，例如 `"sample.msi"`。扩展格式未编入时返回 `unsupported`。
+脚本扩展名包括 ps1、psd1、psm1、ps1xml、psc1、cdxml、mof、js、jse、vbs、vbe、wsf。
 
 ### Linux（Ubuntu / Debian）
 
@@ -154,6 +188,22 @@ JSON 非法 UTF-8 字节替换为 Unicode 替换字符；日期为 UTC，时间�
 
 ## 信任和吊销策略
 
+```sh
+PESignAnalyzerOpenSSL --json --offline-roots roots.pem --revoked-certificates revoked.txt sample.exe
+```
+
+`--offline-roots` 只信任指定的自签 CA，禁用系统根、中间证书缓存和联网补链。
+仅允许含 1 到 512 个证书块、最大 2 MiB 的 PEM 文件，重复根按 SHA-256 去重。
+叶证书必须为非 CA 且显式具有代码签名 EKU，若有 Key Usage 则必须允许数字签名。
+签名者链按当前时间检查，链深度限制为 8，OpenSSL 认证级别为 1。
+时间戳单独验证，不回溯签名者链的校验时间。此模式不能同时使用其他 CA 输入或 cache/online 吊销模式。
+
+`--revoked-certificates` 接受最大 2 MiB 的本地文本，每行一个十六进制 SHA-1 或 SHA-256
+签名者证书指纹，忽略大小写、空行及 `#` 注释。仅匹配实际签名者。
+命中时即使链可信也报告 `revoked`，最终校验失败。未命中不代表已通过 CRL 或 OCSP 检查。
+
+常规模式的策略如下。
+
 - Windows：当前用户和计算机 ROOT、Disallowed、根证书用途限制。
 - Windows HTTPS 在支持 CURLSSLOPT_NATIVE_CA 的 libcurl 上也使用系统 CA，避免依赖
   DLL 原安装目录中的 CA bundle；当前 Windows 发布包已验证该行为。
@@ -190,8 +240,29 @@ JSON schemaVersion 为 2，parseStatus 为 ok、partial 或 error。
 顶层 verification 是汇总字符串；verificationResult 包含 contentDigest、
 cmsSignature、certificateChain、timestamp、revocation、overall、errorCode、
 verificationTime、实际 chain 及 details。
-每个 signature/signer 都有独立结果，汇总取第一条主签名的第一个签者。
+每个 signature/signer 都有独立结果。从 0.4.0 起，顶层 `verification` 与
+`verificationResult.overall` 要求结构完整且所有签名、所有签名者均通过。
+其余顶层 verificationResult 字段仍表示首个签名的首个签名者。
+任一无效签名都导致验签失败，其他项均通过而吊销状态未知时返回 indeterminate。
 未验证时 verification 为 not_performed，退出 0 仅表示解析成功。
+
+| 字段 | 解释 |
+|---|---|
+| `status` | 内容完整性。正常布局下至少一份签名完整可为 valid。其他状态包括 invalid、unsigned、malformed、unsupported、resource_exhausted、not_checked |
+| `trust` | 至少一条签名者链可信时为 trusted，无根且未尝试验证为 not_checked |
+| `authentihashSha256` | 验证时按严格 PE 布局重算，无签名也可用。节重叠时为 null |
+| `signatures[].embeddedDigest / computedDigest` | 签名中声明的摘要与独立核对的摘要。格式不适用或无法重算时留空 |
+| `signers[].commonName / issuerCommonName / certificateSha1 / certificateSha256` | 按签发者与序列号唯一匹配的实际签名证书身份。缺失或有歧义时留空 |
+| `signers[].timestampPresent` | 时间戳属性存在标志，检查结果见 verification.timestamp |
+| `signers[].verification.signedContent / signatureValue` | 分开验证 contentType、messageDigest 对内容的绑定和公钥签名值。两者均通过时 cmsSignature 才有效 |
+| `issues[]` | 结构化问题，按需附从零开始的 signatureIndex、signerIndex、状态及失败原因 |
+
+完整性与信任可能来自不同签名。判断最终结果请使用 `verification`，RDP 还需检查 `signedScope`。
+节区重叠时 `pe_section_raw_overlap` 记录首对节索引及左闭右开文件区间
+`[overlapStart, overlapEnd)`。可安全定位的签名仍会验证，但文件状态为 malformed。
+后续证书记录损坏时停止枚举并保留已解析结果。常见问题还包括
+`pe_certificate_table_malformed`、`image_digest_mismatch`、`signed_content_failure`、
+`signature_value_failure`、`certificate_chain_untrusted` 和 `signature_limit_exceeded`。
 
 signers[].certificateChain 包含 status、certificates、details。certificates 按叶证书、
 中间证书、根证书排列，并包含完整的主题、发行者、序列号、指纹、有效期及 CRL 地址。
@@ -233,12 +304,15 @@ verification_tests.cpp 生成根、中间证书、签者/TSA、PE、Catalog、CR
 |---|---|
 | pe_reader.cpp / pkcs7_parser.cpp | 有界 PE 和签名元数据 |
 | digest.cpp / catalog.cpp | PE 摘要、CTL 成员、Catalog 查找 |
-| verification.cpp | 签名、时间戳、逐签者汇总 |
+| subjects.cpp / formats | 格式分流、签名区及受保护内容 |
+| verification.cpp / evidence.cpp | 签名、时间戳、逐签者检查及汇总 |
 | trust.cpp / network.cpp | 信任来源、构链、吊销、缓存、HTTP |
 | report.cpp / main.cpp | 文本/JSON、CLI 和退出码 |
 
-输入上限 1 GiB、4096 记录；单条 PKCS#7 最大 64 MiB、嵌套深度 8，
-签名总数 64、每条 128 签者和 512 证书、每签者 64 时间戳。
+输入上限 1 GiB，PE 证书表最多 8 MiB、32 条记录。内嵌签名累计解析上限 16 MiB，
+嵌套深度 4，签名总数 16，每条最多 8 个签名者和 64 张证书，每签者最多 64 个时间戳。
+签名属性最多 128 项、编码长度最多 256 KiB。安装包和应用包限制为 10000 个条目和
+128 MiB 展开数据，脚本最多 16 MiB，RDP 最多 8 MiB。
 解析元数据预算 16 MiB（最坏 JSON 转义估算），字段最大 4 KiB。
 Catalog 扫描最多 100000 文件；网络仅 HTTP/HTTPS、最多 3 次重定向、
 每链最多 32 请求，响应大小及累计时间受限。文件当前整体读取。
@@ -251,7 +325,13 @@ Catalog 扫描最多 100000 文件；网络仅 HTTP/HTTPS、最多 3 次重定�
 
 ## English overview
 
-An independent C++17 / OpenSSL 3 / libcurl PE Authenticode analyzer and verifier.
+An independent C++17 / OpenSSL 3 / libcurl Authenticode analyzer and verifier.
+Standalone catalogs and WIM/ESD are included. Configure with
+`-DPESIGN_EXTENDED_FORMATS=ON` and a recent Rust toolchain for CAB, MSI,
+AppX/MSIX, scripts and RDP. RDP verification covers only the listed settings.
+Use `--offline-roots` for exclusive PEM roots and `--revoked-certificates` for
+a local signer fingerprint list. File verification requires all signers to pass.
+The independent integrity and trust summaries may refer to different signers.
 It supports embedded/catalog signatures, multiple/nested signers, image integrity,
 cryptographic signatures, RFC 3161/PKCS#9 timestamps, certificate chains, and
 cached/online CRL/OCSP. Native APIs supply Windows/macOS trust settings; OpenSSL

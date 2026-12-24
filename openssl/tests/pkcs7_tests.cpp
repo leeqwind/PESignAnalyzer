@@ -733,6 +733,9 @@ int main() {
                  Bytes bytes = der(p7.get(), i2d_PKCS7);
                  bytes.insert(bytes.end(), 7, 0);
                  sole_signature(parse(bytes));
+                 bytes.push_back(0);
+                 check(!parse(bytes).errors.empty(), "excessive DER padding accepted");
+                 bytes.pop_back();
                  bytes.back() = 0xff;
                  check(!parse(bytes).errors.empty(), "nonzero trailing bytes were accepted");
              }},
@@ -827,14 +830,14 @@ int main() {
                      bytes = der(parent.get(), i2d_PKCS7);
                  }
                  const auto deep = parse(bytes);
-                 check(!deep.errors.empty() && deep.signatures.size() <= 9,
+                 check(!deep.errors.empty() && deep.signatures.size() <= 5,
                        "nested depth limit not enforced");
                  bytes = der(leaf.get(), i2d_PKCS7);
                  pesign::Analysis aggregate;
                  for (std::size_t record = 0; record != 65; ++record) {
                      pesign::detail::parse_pkcs7(bytes.data(), bytes.size(), record, aggregate);
                  }
-                 check(!aggregate.errors.empty() && aggregate.signatures.size() <= 64,
+                 check(!aggregate.errors.empty() && aggregate.signatures.size() <= 16,
                        "Analysis-wide signature limit not enforced");
              }},
             {"signer count limit", [&] {
@@ -855,7 +858,7 @@ int main() {
                  const auto result = parse(der(p7.get(), i2d_PKCS7));
                  check(!result.errors.empty(), "129 signers accepted without a limit error");
                  for (const auto& signature : result.signatures) {
-                     check(signature.signers.size() <= 128, "signer count limit not enforced");
+                     check(signature.signers.size() <= 8, "signer count limit not enforced");
                  }
              }},
             {"oversized CRL URI is omitted without losing ordinary certificate metadata", [&] {
