@@ -1,4 +1,5 @@
 #include "verification_internal.h"
+#include "der.h"
 
 #include <openssl/asn1.h>
 #include <openssl/bn.h>
@@ -39,50 +40,9 @@ constexpr std::size_t max_diagnostics = 1024;
 template <typename T, void (*Free)(T*)>
 using Handle = std::unique_ptr<T, decltype(Free)>;
 
-struct Bytes {
-    const unsigned char* data = nullptr;
-    std::size_t size = 0;
-};
-
-struct DerValue {
-    unsigned char tag = 0;
-    Bytes encoded;
-    Bytes content;
-};
-
-// Only definite DER lengths are accepted here. The enclosing PKCS#7 decoder
-// handles its own encoding; this reader follows the fixed SPC digest structure.
-bool read_der(Bytes bytes, std::size_t& cursor, DerValue& value) {
-    const std::size_t start = cursor;
-    if (cursor >= bytes.size) return false;
-    value.tag = bytes.data[cursor++];
-    if ((value.tag & 0x1f) == 0x1f) {
-        if (cursor >= bytes.size || bytes.data[cursor] == 0x80) return false;
-        unsigned tag_bytes = 0;
-        do {
-            if (cursor >= bytes.size || ++tag_bytes > 5) return false;
-        } while (bytes.data[cursor++] & 0x80);
-    }
-    if (cursor >= bytes.size) return false;
-    const unsigned char first_length = bytes.data[cursor++];
-    std::size_t length = first_length;
-    if (first_length & 0x80) {
-        const unsigned count = first_length & 0x7f;
-        if (count == 0 || count > sizeof(std::size_t) ||
-            count > bytes.size - cursor || bytes.data[cursor] == 0) return false;
-        length = 0;
-        for (unsigned i = 0; i < count; ++i) {
-            if (length > (std::numeric_limits<std::size_t>::max() >> 8)) return false;
-            length = (length << 8) | bytes.data[cursor++];
-        }
-        if (length < 128) return false;
-    }
-    if (length > bytes.size - cursor) return false;
-    value.content = {bytes.data + cursor, length};
-    cursor += length;
-    value.encoded = {bytes.data + start, cursor - start};
-    return true;
-}
+using asn1::Bytes;
+using asn1::DerValue;
+using asn1::read_der;
 
 bool only_zero_tail(const unsigned char* cursor, const unsigned char* end) {
     return std::all_of(cursor, end, [](unsigned char byte) { return byte == 0; });

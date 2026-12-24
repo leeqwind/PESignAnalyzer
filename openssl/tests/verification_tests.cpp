@@ -1,5 +1,6 @@
 #include "pesign/analyzer.h"
 #include "verification_fixtures.h"
+#include "timing_fixtures.h"
 
 #include <functional>
 #include <iostream>
@@ -601,6 +602,35 @@ int run(int argc, Char** argv) {
                 attach_timestamp(future.get(), fixtures, nullptr, false, false, "20300101000000Z");
                 require(first(pesign::analyze_bytes(attach(image(), future.get()), options(fixtures))).timestamp != "valid",
                         "future timestamp accepted");
+            }},
+            {"Strict ESS checks for Authenticode timing attribute certificates", [&] {
+                auto strict = options(fixtures);
+                strict.strict_timestamps = true;
+                for (const auto test : {TimingCase::valid, TimingCase::mixed, TimingCase::sha384}) {
+                    const auto bytes = timing_sample(fixtures, test);
+                    const auto result = pesign::analyze_bytes(bytes, strict);
+                    valid(result, "TSA-signed timing metadata");
+                    const auto& verification = first(result);
+                    require(verification.timestamp == "valid" &&
+                        std::any_of(verification.details.begin(), verification.details.end(), [](const auto& line) {
+                            return line.find("Verified signed ESSCertIDv2 timing") != std::string::npos;
+                        }), "timing reference unresolved");
+                    auto untrusted = strict;
+                    untrusted.ca_file.clear();
+                    require(first(pesign::analyze_bytes(bytes, untrusted)).timestamp != "valid",
+                            "timing reference replaced TSA trust");
+                }
+                for (const auto test : {TimingCase::missing, TimingCase::duplicate, TimingCase::changed,
+                         TimingCase::wrong_holder, TimingCase::wrong_name, TimingCase::wrong_issuer,
+                         TimingCase::wrong_serial, TimingCase::wrong_reference_issuer, TimingCase::expired,
+                         TimingCase::not_yet_valid, TimingCase::unknown_attribute, TimingCase::unknown_policy,
+                         TimingCase::wrong_path, TimingCase::wrong_first, TimingCase::wrong_imprint,
+                         TimingCase::standard, TimingCase::wrong_tag, TimingCase::weak_id,
+                         TimingCase::fractional_expiry, TimingCase::malformed_bits}) {
+                    const auto result = pesign::analyze_bytes(timing_sample(fixtures, test), strict);
+                    require(first(result).timestamp == "invalid" && first(result).overall == "invalid",
+                            "accepted invalid timing reference case " + std::to_string(static_cast<int>(test)));
+                }
             }},
             {"Microsoft additional ESS references distinguish compatibility and strict policy", [&] {
                 auto ms = fixtures.signature(fixtures.expired.get());

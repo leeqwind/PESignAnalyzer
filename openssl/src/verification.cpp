@@ -1,4 +1,5 @@
 #include "verification_internal.h"
+#include "timing_certificate.h"
 #include "formats.h"
 
 #include <openssl/asn1.h>
@@ -34,7 +35,7 @@ constexpr int max_timestamps = 64;
 template <typename T, void (*Free)(T*)>
 using Handle = std::unique_ptr<T, decltype(Free)>;
 
-struct Bytes { const unsigned char* data = nullptr; std::size_t size = 0; };
+using asn1::Bytes;
 
 void detail(Verification& verification, const std::string& text) {
     if (verification.details.size() < 128) verification.details.push_back(text);
@@ -91,22 +92,11 @@ Bytes attribute_bytes(const ASN1_TYPE* value) {
 // SPC and Microsoft's CTL use that form; CMS TSTInfo uses an OCTET STRING and
 // its complete embedded DER value is hashed instead.
 bool sequence_prefix(Bytes input, Bytes& encoded, Bytes& output) {
-    if (input.size < 2 || input.data[0] != 0x30) return false;
-    std::size_t cursor = 2, length = input.data[1];
-    if (length & 0x80) {
-        const std::size_t count = length & 0x7f;
-        if (!count || count > sizeof(std::size_t) || count > input.size - cursor || input.data[cursor] == 0)
-            return false;
-        length = 0;
-        for (std::size_t i = 0; i < count; ++i) {
-            if (length > (std::numeric_limits<std::size_t>::max() >> 8)) return false;
-            length = (length << 8) | input.data[cursor++];
-        }
-        if (length < 128) return false;
-    }
-    if (length > input.size - cursor) return false;
-    encoded = {input.data, cursor + length};
-    output = {input.data + cursor, length};
+    asn1::DerValue value;
+    std::size_t cursor = 0;
+    if (!asn1::read_der(input, cursor, value) || value.tag != 0x30) return false;
+    encoded = value.encoded;
+    output = value.content;
     return true;
 }
 
@@ -115,19 +105,7 @@ bool sequence_body(Bytes input, Bytes& output) {
     return sequence_prefix(input, encoded, output) && encoded.size == input.size;
 }
 
-std::vector<unsigned char> wrap_sequence(Bytes value) {
-    std::vector<unsigned char> encoded{0x30};
-    if (value.size < 128) encoded.push_back(static_cast<unsigned char>(value.size));
-    else {
-        unsigned char length[sizeof(std::size_t)]{};
-        std::size_t count = 0, remaining = value.size;
-        while (remaining) { length[count++] = static_cast<unsigned char>(remaining & 0xff); remaining >>= 8; }
-        encoded.push_back(static_cast<unsigned char>(0x80 | count));
-        while (count) encoded.push_back(length[--count]);
-    }
-    encoded.insert(encoded.end(), value.data, value.data + value.size);
-    return encoded;
-}
+using asn1::wrap_sequence;
 
 // Keep the complete first ESSCertID, including hash algorithm and issuerSerial.
 // The original attribute is decoded before this projection, so malformed extra
@@ -376,7 +354,15 @@ bool tsa_name_matches(GENERAL_NAME* name, X509* certificate) {
     return false;
 }
 
-bool check_ess(CMS_SignerInfo* signer, const ChainResult& verified_chain, bool only_signer) {
+struct TimingReference {
+    Bytes token;
+    TS_TST_INFO* info;
+    bool resolved = false;
+    std::string failure;
+};
+
+bool check_ess(CMS_SignerInfo* signer, const ChainResult& verified_chain, bool only_signer,
+               TimingReference* timing = nullptr) {
     const auto get = [signer](int nid, bool& valid) -> const ASN1_TYPE* {
         const int index = CMS_signed_get_attr_by_NID(signer, nid, -1);
         if (index < 0) return nullptr;
@@ -419,11 +405,28 @@ bool check_ess(CMS_SignerInfo* signer, const ChainResult& verified_chain, bool o
             !sk_X509_push(candidates.get(), certificate.get())) return false;
         certificate.release();
     }
-    return OSSL_ESS_check_signing_certs(first.get(), second.get(), candidates.get(), 1) == 1;
+    if (OSSL_ESS_check_signing_certs(first.get(), second.get(), candidates.get(), 1) == 1) return true;
+    if (only_signer || !timing || !v2 || verified_chain.status != "trusted" ||
+        verified_chain.revocation == "revoked" || sk_X509_num(candidates.get()) < 2) return false;
+
+    // An AC cannot be added to the X.509 trust path. Resolve its signed
+    // reference separately, then require OpenSSL to verify everything else.
+    std::vector<unsigned char> remaining;
+    if (!resolve_timing_reference(timing->token, timing->info, sk_X509_value(candidates.get(), 0),
+                                  sk_X509_value(candidates.get(), 1), attribute_bytes(v2),
+                                  remaining, timing->failure)) return false;
+    ERR_clear_error();
+    const unsigned char* cursor = remaining.data();
+    second.reset(d2i_ESS_SIGNING_CERT_V2(nullptr, &cursor, static_cast<long>(remaining.size())));
+    if (!second || cursor != remaining.data() + remaining.size() ||
+        OSSL_ESS_check_signing_certs(first.get(), second.get(), candidates.get(), 1) != 1) return false;
+    timing->resolved = true;
+    return true;
 }
 
 TimestampResult rfc3161(Bytes raw, Bytes original_signature, STACK_OF(X509)* additional_certificates,
-                        const AnalysisContext& options, bool enforce_all_ess) {
+                        const AnalysisContext& options, bool microsoft) {
+    const bool enforce_all_ess = options.strict_timestamps || !microsoft;
     TimestampResult result;
     const auto fail = [&result](const char* message) { result.details.push_back(message); return result; };
     if (!raw.data || !raw.size || raw.size > max_payload || raw.size > LONG_MAX) return fail("Invalid RFC3161 token payload");
@@ -433,6 +436,7 @@ TimestampResult rfc3161(Bytes raw, Bytes original_signature, STACK_OF(X509)* add
     if (!token || !zero_tail(cursor, raw.data + raw.size) ||
         OBJ_obj2nid(CMS_get0_type(token.get())) != NID_pkcs7_signed ||
         oid(CMS_get0_eContentType(token.get())) != tst_info_oid) return fail("RFC3161 token must contain CMS SignedData with TSTInfo");
+    const Bytes token_der{raw.data, static_cast<std::size_t>(cursor - raw.data)};
     STACK_OF(CMS_SignerInfo)* signers = CMS_get0_SignerInfos(token.get());
     if (!signers || sk_CMS_SignerInfo_num(signers) != 1) return fail("RFC3161 requires exactly one signer");
     ASN1_OCTET_STRING** content = CMS_get0_content(token.get());
@@ -506,13 +510,19 @@ TimestampResult rfc3161(Bytes raw, Bytes original_signature, STACK_OF(X509)* add
         return result;
     }
     ERR_clear_error();
-    if (!check_ess(signer, chain, false)) {
-        const std::string error = errors();
+    TimingReference timing{token_der, info.get(), false, {}};
+    if (!check_ess(signer, chain, false, microsoft ? &timing : nullptr)) {
+        const std::string openssl_error = errors();
+        const auto& error = timing.failure.empty() ? openssl_error : timing.failure;
         if (enforce_all_ess) {
             result.details.push_back("Strict RFC3161 ESS verification cannot validate additional certificate or attribute-certificate references: " + error);
             return result;
         }
         result.details.push_back("Microsoft Authenticode compatibility: the first ESS certificate hash and issuerSerial are verified; additional ESS certificate or attribute-certificate references could not be validated and are ignored: " + error);
+    } else if (timing.resolved) {
+        result.details.push_back("Verified signed ESSCertIDv2 timing attribute certificate reference, TSA holder, "
+            "issuer name and validity at genTime. Timing metadata only. The attribute certificate issuer signature "
+            "was not independently verified and confers no trust.");
     }
     result.revocation = chain.revocation;
     result.status = chain.status == "trusted" && chain.revocation != "revoked" ? "valid" : "untrusted";
@@ -581,7 +591,7 @@ std::optional<std::time_t> verify_timestamps(PKCS7_SIGNER_INFO* signer, STACK_OF
             }
             const Bytes raw = attribute_bytes(X509_ATTRIBUTE_get0_type(attr, j));
             const TimestampResult timestamp = rfc ? rfc3161(raw, bytes(signer->enc_digest), bag, options,
-                options.strict_timestamps || id == standard_timestamp_oid) :
+                id == microsoft_timestamp_oid) :
                 legacy(raw, bytes(signer->enc_digest), bag, options, crls);
             for (const auto& text : timestamp.details)
                 detail(verification, "Timestamp " + std::to_string(timestamp_count - 1) + ": " + text);

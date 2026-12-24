@@ -205,6 +205,14 @@ PESignAnalyzerOpenSSL --json --offline-roots roots.pem --revoked-certificates re
   绑定实际 TSA 签名证书，额外 ESS 证书/属性证书引用不强制决定信任。
   此类兼容情况在 details 中明确输出。--strict-timestamps 要求全部额外引用满足约束，
   不匹配或无法验证时失败。标准 RFC 3161 时间戳 OID 始终执行严格 ESS 检查。
+- 对 Authenticode 中策略为 `1.3.6.1.4.1.601.10.3.1` 的计时令牌，支持签名属性
+  SigningCertificateV2 中的计时属性证书引用。只从同一令牌的 CertificateSet 取证，
+  还原隐式标签后按 SHA-256、SHA-384 或 SHA-512 核对完整 DER。检查持有者名称和
+  TSA 证书指纹、签发者名称、可选 issuerSerial、计时属性及 genTime 有效期。
+  首项和所有其余公钥证书引用仍须通过 OpenSSL 链匹配。严格模式拒绝缺失、
+  重复、未知或不一致的引用。
+- 计时属性证书只作为 TSA 已签名摘要绑定的元数据。此检查不独立验证属性签发机构的签名，
+  不采信属性授权，也不将属性证书加入证书链或信任库。
 - none 不查吊销、不联网、不读取本工具的中间证书缓存；
   cache 读取本地 CRL/OCSP 和缓存中间证书、不联网；
   online 允许 AIA 补链及 CRL/OCSP 请求，保存经验证的响应。
@@ -296,6 +304,7 @@ format_tests.cpp 覆盖安装包流和元数据、应用包 ZIP64 及块映射�
 | installer.cpp | MSI 复合文件、签名流和扩展元数据 |
 | package_zip.cpp / package.cpp | AppX/MSIX 容器、块映射和包摘要 |
 | verification.cpp / evidence.cpp | 签名、时间戳、逐签者检查及汇总 |
+| timing_certificate.cpp / der.h | 时间戳计时属性证书引用和有界 DER 解析 |
 | trust.cpp / network.cpp | 信任来源、构链、吊销、缓存、HTTP |
 | report.cpp / main.cpp | 文本/JSON、CLI 和退出码 |
 
@@ -322,6 +331,10 @@ AppX/MSIX, scripts and RDP. RDP verification covers only the listed settings.
 Use `--offline-roots` for exclusive PEM roots and `--revoked-certificates` for
 a local signer fingerprint list. File verification requires all signers to pass.
 The independent integrity and trust summaries may refer to different signers.
+`--strict-timestamps` requires all ESS references to match. A supported timing
+attribute certificate is bound to the TSA by its signed ESSCertIDv2 digest.
+Its issuer signature is not independently verified. It conveys no authorization
+and never supplies trust anchors or public-key chain candidates.
 It supports embedded/catalog signatures, multiple/nested signers, image integrity,
 cryptographic signatures, RFC 3161/PKCS#9 timestamps, certificate chains, and
 cached/online CRL/OCSP. Native APIs supply Windows/macOS trust settings; OpenSSL

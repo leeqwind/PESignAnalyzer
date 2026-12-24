@@ -308,10 +308,11 @@ inline Bytes attach(const Bytes& unsigned_image, PKCS7* p7, bool plus = false) {
     std::copy(payload.begin(), payload.end(), bytes.begin() + offset + 8);
     return bytes;
 }
-inline Bytes timestamp_info(const Bytes& signature, const char* time = "20260102030405Z") {
+inline Bytes timestamp_info(const Bytes& signature, const char* time = "20260102030405Z",
+                            const char* policy_oid = "1.2.3.4.5") {
     auto info = own<TS_TST_INFO, TS_TST_INFO_free>(TS_TST_INFO_new(), "TSTInfo");
     ssl_check(TS_TST_INFO_set_version(info.get(), 1) == 1, "TST version");
-    auto policy = own<ASN1_OBJECT, ASN1_OBJECT_free>(OBJ_txt2obj("1.2.3.4.5", 1), "TST policy");
+    auto policy = own<ASN1_OBJECT, ASN1_OBJECT_free>(OBJ_txt2obj(policy_oid, 1), "TST policy");
     ssl_check(TS_TST_INFO_set_policy_id(info.get(), policy.get()) == 1, "TST policy ID");
     auto imprint = own<TS_MSG_IMPRINT, TS_MSG_IMPRINT_free>(TS_MSG_IMPRINT_new(), "TST imprint");
     auto algorithm = own<X509_ALGOR, X509_ALGOR_free>(X509_ALGOR_new(), "TST algorithm");
@@ -332,8 +333,9 @@ inline Bytes timestamp_info(const Bytes& signature, const char* time = "20260102
 inline Bytes timestamp(X509* cert, EVP_PKEY* key, X509* intermediate, const Bytes& signature,
                        const char* time = "20260102030405Z", bool key_id = false,
                        X509* bound_cert = nullptr, X509* extra_reference = nullptr,
-                       bool wrong_issuer_serial = false) {
-    const auto content = timestamp_info(signature, time);
+                       bool wrong_issuer_serial = false, const Bytes& extra_ids = {},
+                       const char* policy = "1.2.3.4.5") {
+    const auto content = timestamp_info(signature, time, policy);
     auto cms = own<CMS_ContentInfo, CMS_ContentInfo_free>(
         CMS_sign(nullptr, nullptr, nullptr, nullptr, CMS_PARTIAL | CMS_BINARY), "CMS timestamp");
     auto object = own<ASN1_OBJECT, ASN1_OBJECT_free>(OBJ_txt2obj(tst_oid, 1), "CMS content OID");
@@ -349,6 +351,10 @@ inline Bytes timestamp(X509* cert, EVP_PKEY* key, X509* intermediate, const Byte
     auto ess = own<ESS_SIGNING_CERT_V2, ESS_SIGNING_CERT_V2_free>(
         OSSL_ESS_signing_cert_v2_new_init(EVP_sha256(), bound_cert ? bound_cert : cert, references.get(), 1), "ESS binding");
     auto ess_bytes = der(ess.get(), i2d_ESS_SIGNING_CERT_V2);
+    if (!extra_ids.empty()) {
+        const auto ids = content_bytes(content_bytes(ess_bytes));
+        ess_bytes = tlv(0x30, tlv(0x30, concat(ids, extra_ids)));
+    }
     if (wrong_issuer_serial) {
         require(!extra_reference && ess_bytes.size() >= 3 &&
             ess_bytes[ess_bytes.size() - 3] == 0x02 && ess_bytes[ess_bytes.size() - 2] == 0x01,
