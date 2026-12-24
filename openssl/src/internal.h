@@ -24,6 +24,13 @@ using ImageDigests = std::map<std::string, std::vector<std::uint8_t>>;
 void compute_image_digests(const std::vector<std::uint8_t>& bytes,
                           const std::vector<std::string>& algorithms, ImageDigests& output,
                           bool allow_overlap = false);
+struct SubjectData {
+    std::vector<std::uint8_t> content, legacy_content, metadata, metadata_hash;
+    bool enhanced = false;
+    bool legacy_only = false;
+    std::string binding_error;
+    std::size_t package_hash_size = 0;
+};
 struct AnalysisContext : Options {
     explicit AnalysisContext(const Options& options) : Options(options) {}
     mutable std::array<std::shared_ptr<TrustSources>, 3> trust;
@@ -31,8 +38,9 @@ struct AnalysisContext : Options {
     bool allow_overlap = false;
     std::set<std::string> revoked;
     std::vector<std::uint8_t> detached;
+    SubjectData format;
     std::string subject = "pe";
-    std::size_t wim_end = 0;
+    std::size_t wim_end = 0, cab_end = 0;
     const std::vector<std::uint8_t>& digest(const std::vector<std::uint8_t>& pe,
                                             const std::string& oid) const {
         const auto found = digests.find(oid);

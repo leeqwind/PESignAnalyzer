@@ -5,7 +5,7 @@
 基于 OpenSSL 的跨平台版本位于 [`openssl/`](openssl/README.md)，使用独立的
 CMake 构建入口，目标平台为 Windows、Linux 和 macOS。已移植嵌入式及 Catalog
 签名解析、内容摘要和密码学验签、两类时间戳、证书链与缓存/在线吊销检查。
-还可独立检查 CAT 和 WIM/ESD。扩展构建支持 CAB、MSI、AppX/MSIX、PowerShell/WSH
+还可独立检查 CAT 和 WIM/ESD。默认支持 CAB、MSI、AppX/MSIX、PowerShell/WSH
 脚本及 RDP 指定设置的签名。下文介绍原 Windows CryptoAPI 版本。
 跨平台版本的依赖、选项和信任策略见子目录文档。
 

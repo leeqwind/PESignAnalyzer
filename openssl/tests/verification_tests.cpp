@@ -67,7 +67,6 @@ void complete_metadata_chain(const pesign::Signer& signer, const Fixtures& fixtu
     require(root.crl_distribution_points == std::vector<std::string>{"http://127.0.0.1:1/offline.crl"},
             std::string(context) + ": root CRL metadata missing");
 }
-#ifdef PESIGN_EXTENDED_FORMATS
 std::string base64(const Bytes& bytes) {
     std::string text(4 * ((bytes.size() + 2) / 3) + 1, '\0');
     const auto length = EVP_EncodeBlock(reinterpret_cast<unsigned char*>(&text[0]), bytes.data(),
@@ -83,15 +82,6 @@ Bytes utf16(const std::string& ascii) {
     }
     return bytes;
 }
-Bytes signed_digest(const Fixtures& fixtures, const Bytes& digest, const char* subject_oid) {
-    const auto content = indirect_data(digest, NID_sha256, subject_oid);
-    auto p7 = signed_data(content);
-    signer(p7.get(), fixtures.code.get(), fixtures.signer_key.get(), content_bytes(content));
-    ssl_check(PKCS7_add_certificate(p7.get(), fixtures.intermediate.get()) == 1, "issuer");
-    return der(p7.get(), i2d_PKCS7);
-}
-#endif
-
 Bytes ctl(const Bytes& digest, bool include_attributes = true) {
     const auto usage = tlv(0x30, oid("1.3.6.1.4.1.311.12.1.1"));
     const auto time = tlv(0x17, Bytes{'2','6','0','1','0','2','0','3','0','4','0','5','Z'});
@@ -329,7 +319,6 @@ int run(int argc, Char** argv) {
                 bytes.push_back(0);
                 require(pesign::analyze_bytes(bytes, options(fixtures)).status == "malformed", "WIM trailing data");
             }},
-#ifdef PESIGN_EXTENDED_FORMATS
             {"CAB reserve area and content binding", [&] {
                 Bytes cab(80, 0);
                 std::copy_n("MSCF", 4, cab.begin());
@@ -399,7 +388,6 @@ int run(int argc, Char** argv) {
                 require(pesign::analyze_bytes(Bytes(text.begin(), text.end()), opts).status == "malformed",
                         "ambiguous RDP record");
             }},
-#endif
             {"independent Authenticode digests for PE32 and PE32+", [&] {
                 for (bool plus : {false, true}) {
                     const auto bytes = image(plus);

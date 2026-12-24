@@ -88,8 +88,8 @@ def main():
             requirements = 'macOS 15+ arm64 (Apple Silicon). Non-system dylibs included. Ad-hoc signed, not notarized.'
         elif not windows:
             requirements = ('Linux x64, Ubuntu 24.04+ (glibc 2.39+). Install runtime dependencies:\n'
-                            '  sudo apt-get install libssl3t64 libcurl4t64 ca-certificates\n'
-                            'OpenSSL/libcurl use system packages and are not bundled.')
+                            '  sudo apt-get install libssl3t64 libcurl4t64 zlib1g libexpat1 ca-certificates\n'
+                            'OpenSSL/libcurl/zlib/Expat use system packages and are not bundled.')
         metadata = {'tag': tag, 'commit': commit, 'product': product, 'analyzer_version': version,
                     'platform': platform, 'requirements': requirements}
         if not native:

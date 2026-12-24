@@ -1,4 +1,5 @@
 #include "verification_internal.h"
+#include "formats.h"
 
 #include <openssl/asn1.h>
 #include <openssl/cms.h>
@@ -644,10 +645,9 @@ std::string content_verification(PKCS7* p7, Signature& signature, Bytes encoded,
     }
     if (!p7 || signature.content_type != spc_oid || signature.digest_algorithm.oid.empty()) return "error";
     if (options.subject == "app_package") {
-        if (options.digests.empty()) return "invalid";
-        signature.computed_digest = hex_bytes(options.digests.begin()->second);
-        return !signature.computed_digest.empty() && signature.computed_digest == signature.embedded_digest
-            ? "valid" : "invalid";
+        if (formats::package_digest(options, signature)) return "valid";
+        detail(output, options.format.binding_error.empty() ? "Package digest mismatch" : options.format.binding_error);
+        return "invalid";
     }
     const auto expected = unhex(signature.embedded_digest);
     if (expected.empty()) return "error";
@@ -656,7 +656,16 @@ std::string content_verification(PKCS7* p7, Signature& signature, Bytes encoded,
         signature.computed_digest = hex_bytes(actual);
         if (actual.size() == expected.size() && CRYPTO_memcmp(actual.data(), expected.data(), actual.size()) == 0)
             return "valid";
-        detail(output, "The embedded digest does not match the recomputed Authenticode digest");
+        if (options.subject == "script") {
+            const auto fallback = options.digests.find("ansi:" + signature.digest_algorithm.oid);
+            if (fallback != options.digests.end() && fallback->second == expected) {
+                signature.computed_digest = hex_bytes(fallback->second);
+                return "valid";
+            }
+        }
+        if (options.subject == "installer" && actual.empty())
+            detail(output, "MsiDigitalSignatureEx does not match the installer metadata");
+        else detail(output, "The embedded digest does not match the recomputed Authenticode digest");
         return "invalid";
     } catch (const ParseError& error) {
         detail(output, error.what());
@@ -677,6 +686,11 @@ void verify_decoded(PKCS7* p7, std::size_t index, const std::vector<std::uint8_t
     }
     Verification image;
     image.content_digest = has_content ? content_verification(p7, signature, encoded, pe, options, catalog, image) : "error";
+    if (options.subject == "script" && image.content_digest == "valid" &&
+        (options.format.legacy_only || signature.computed_digest !=
+            hex_bytes(options.digest(pe, signature.digest_algorithm.oid)))) {
+        analysis.warnings.push_back("BOM-less script digest matches Windows-1252 decoding");
+    }
     STACK_OF(PKCS7_SIGNER_INFO)* signers = PKCS7_get_signer_info(p7);
     const int count = signers ? std::min(sk_PKCS7_SIGNER_INFO_num(signers), max_signers) : 0;
     std::size_t metadata_signer = 0;

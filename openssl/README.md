@@ -2,7 +2,7 @@
 
 基于 OpenSSL 的跨平台 Windows Authenticode 解析和验证库，版本 **0.4.0**。
 使用 C++17、OpenSSL libcrypto 和 libcurl，目标平台为 Windows、Linux、macOS。
-基础构建可分析 PE、CAT 和 WIM/ESD。扩展构建还支持安装包、应用包、脚本和 RDP 文件。
+默认支持 PE、CAT、WIM/ESD、安装包、应用包、脚本和 RDP 文件。
 
 本目录使用独立 CMake 入口，根目录 Windows CryptoAPI 版本保留独立构建方式。
 两套实现的运行包均通过 GitHub Releases 分发；本目录不调用 WinTrust 或 CryptCATAdmin。
@@ -32,27 +32,14 @@ signingTime 和时间戳元数据本身是声明。只有通过签名绑定、TS
 
 ## 构建
 
-依赖 CMake 3.20+、C++17 编译器、OpenSSL 3.0+、libcurl 7.68+ 开发包。
+依赖 CMake 3.20+、C++17 编译器、OpenSSL 3.0+、libcurl 7.68+、zlib 和 Expat 开发包。
 建议 GCC 9+、Clang 9+、Apple Clang 12+ 或 Visual Studio 2019+。
 Python 3 可选，用于本地 HTTP 测试。
 
-### 扩展格式
+### 支持的格式
 
-CI 和新版本发布构建使用 `-DPESIGN_EXTENDED_FORMATS=ON`。本地默认关闭，
-保留仅依赖 C++、OpenSSL 和 libcurl 的构建方式。启用后另需近期稳定版 Rust 和 Cargo。
-Windows 32 位构建先运行 `rustup target add i686-pc-windows-msvc`。
-
-```sh
-cmake -S openssl -B .build/extended -DPESIGN_EXTENDED_FORMATS=ON -DCMAKE_BUILD_TYPE=Release
-cmake --build .build/extended --config Release --parallel
-ctest --test-dir .build/extended -C Release --output-on-failure
-```
-
-Cargo 按 `formats/Cargo.lock` 构建静态库，首次构建需获取依赖。
-扩展层使用 `psign-core`、`cfb` 和 `zip` 提取格式数据并重算受保护内容。
+所有格式均由 C++17 实现。应用包使用 zlib 解压 DEFLATE 数据，用 Expat 读取块映射与内容类型。
 PKCS#7、证书链、时间戳与吊销均由同一套 OpenSSL 代码验证。
-用 CMake 目标 `pesign::openssl` 链接时会自动包含扩展库。手动链接安装产物时需同时链接
-`pesign_formats` 和平台运行库。
 
 | 输入 | 报告中的 subject | 验证范围 |
 |---|---|---|
@@ -66,13 +53,13 @@ PKCS#7、证书链、时间戳与吊销均由同一套 OpenSSL 代码验证。
 | RDP | remote_desktop | 仅验证 `signedScope` 列出的设置，其他设置可能被修改 |
 
 文件接口自动读取扩展名。内存接口对依赖扩展名的格式需设置
-`Options::filename_hint`，例如 `"sample.msi"`。扩展格式未编入时返回 `unsupported`。
+`Options::filename_hint`，例如 `"sample.msi"`。
 脚本扩展名包括 ps1、psd1、psm1、ps1xml、psc1、cdxml、mof、js、jse、vbs、vbe、wsf。
 
 ### Linux（Ubuntu / Debian）
 
 ```sh
-sudo apt-get install build-essential cmake libssl-dev libcurl4-openssl-dev
+sudo apt-get install build-essential cmake libssl-dev libcurl4-openssl-dev zlib1g-dev libexpat1-dev
 cmake -S openssl -B .build/openssl-linux -DCMAKE_BUILD_TYPE=Release
 cmake --build .build/openssl-linux --parallel
 ctest --test-dir .build/openssl-linux --output-on-failure
@@ -81,10 +68,10 @@ ctest --test-dir .build/openssl-linux --output-on-failure
 ### macOS（Homebrew）
 
 ```sh
-brew install cmake openssl@3 curl
+brew install cmake openssl@3 curl expat
 cmake -S openssl -B .build/openssl-macos -DCMAKE_BUILD_TYPE=Release \
   -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
-  -DCURL_ROOT="$(brew --prefix curl)"
+  -DCURL_ROOT="$(brew --prefix curl)" -DEXPAT_ROOT="$(brew --prefix expat)"
 cmake --build .build/openssl-macos --parallel
 ctest --test-dir .build/openssl-macos --output-on-failure
 ```
@@ -93,7 +80,7 @@ ctest --test-dir .build/openssl-macos --output-on-failure
 
 ```powershell
 $vcpkgRoot = 'C:\dev\vcpkg'
-& "$vcpkgRoot\vcpkg.exe" install openssl:x64-windows curl:x64-windows
+& "$vcpkgRoot\vcpkg.exe" install openssl:x64-windows curl:x64-windows zlib:x64-windows expat:x64-windows
 cmake -S openssl -B .build/openssl-windows -A x64 `
   "-DCMAKE_TOOLCHAIN_FILE=$vcpkgRoot/scripts/buildsystems/vcpkg.cmake" `
   -DVCPKG_TARGET_TRIPLET=x64-windows
@@ -102,7 +89,7 @@ ctest --test-dir .build/openssl-windows -C Release --output-on-failure
 ```
 
 也可指定 OPENSSL_ROOT_DIR 和 CURL_ROOT 使用匹配架构的开发包。
-动态构建需要 libcrypto、libcurl 及其运行时依赖；vcpkg CMake 集成处理依赖复制。
+动态构建需要 libcrypto、libcurl、zlib、Expat 及其运行时依赖；vcpkg CMake 集成处理依赖复制。
 32 位 Windows 可使用 x86-windows triplet 和 -A Win32；两种架构均解析 PE32/PE32+。
 本机 Windows x64 Release 运行包位于 .build/openssl-native/package/windows-x64，包含程序及所需 DLL；
 解压后保留同目录 DLL 即可运行。当前包使用静态 MSVC 运行库，无需单独安装 VC Runtime。
@@ -130,7 +117,7 @@ OpenSSL 四个平台和原生 Windows 两个架构全部构建、测试及解压
 |---|---|
 | `PESignAnalyzerOpenSSL-<tag>-windows-x64.zip` | Windows x64；静态链接依赖和 MSVC 运行库 |
 | `PESignAnalyzerOpenSSL-<tag>-windows-x86.zip` | Windows x86/x64；静态链接依赖和 MSVC 运行库 |
-| `PESignAnalyzerOpenSSL-<tag>-linux-x64.tar.gz` | Ubuntu 24.04+、glibc 2.39+，安装 `libssl3t64 libcurl4t64 ca-certificates` |
+| `PESignAnalyzerOpenSSL-<tag>-linux-x64.tar.gz` | Ubuntu 24.04+、glibc 2.39+，安装 `libssl3t64 libcurl4t64 zlib1g libexpat1 ca-certificates` |
 | `PESignAnalyzerOpenSSL-<tag>-macos-arm64.tar.gz` | macOS 15+、Apple Silicon；附带非系统 dylib，使用 ad-hoc 签名，未经公证 |
 
 这些是解压运行包；当前不生成 MSI/DMG，也不包含 macOS Intel 或 Linux arm64。
@@ -286,7 +273,7 @@ auto result = pesign::analyze_file("sample.exe", options);
 std::cout << pesign::to_json(result) << '\n';
 ```
 
-链接 CMake 目标 pesign::openssl，或安装后的静态库及 OpenSSL、libcurl 和平台信任库。
+链接 CMake 目标 pesign::openssl，或安装后的静态库及 OpenSSL、libcurl、zlib、Expat 和平台信任库。
 公开头文件不暴露 OpenSSL 或 Windows 类型。文件重载及带 Options 的字节重载默认离线构链；
 Options 可配置 Catalog、根、CRL、缓存及库级验证时间。
 analyze_bytes(bytes) 只解析嵌入式元数据，不读取本地证书库，其 certificateChain.status 为 not_built。
@@ -297,6 +284,7 @@ pe_reader_tests.cpp 检查 PE32/PE32+、目录、节和证书表边界。
 pkcs7_tests.cpp 检查真实 ASN.1、证书匹配、嵌套、两类时间戳、资源限制。
 verification_tests.cpp 生成根、中间证书、签者/TSA、PE、Catalog、CRL/OCSP，
 覆盖离线根证书补齐、链不完整、多签者/嵌套构链，以及正确结果、篡改、过期、用途错误、不可信根、错误成员和时间戳绑定。
+format_tests.cpp 覆盖安装包流和元数据、应用包 ZIP64 及块映射、脚本编码和 RDP 签名范围。
 可选 Python 使用本地 HTTP 服务检查 AIA、CRL、OCSP、缓存及断网行为，
 不依赖外部 CA 服务或系统信任库。CI 配置包括 Windows x64/x86、Linux、macOS。
 
@@ -304,7 +292,9 @@ verification_tests.cpp 生成根、中间证书、签者/TSA、PE、Catalog、CR
 |---|---|
 | pe_reader.cpp / pkcs7_parser.cpp | 有界 PE 和签名元数据 |
 | digest.cpp / catalog.cpp | PE 摘要、CTL 成员、Catalog 查找 |
-| subjects.cpp / formats | 格式分流、签名区及受保护内容 |
+| subjects.cpp / scripts.cpp | 格式识别、WIM、CAB、脚本和 RDP |
+| installer.cpp | MSI 复合文件、签名流和扩展元数据 |
+| package_zip.cpp / package.cpp | AppX/MSIX 容器、块映射和包摘要 |
 | verification.cpp / evidence.cpp | 签名、时间戳、逐签者检查及汇总 |
 | trust.cpp / network.cpp | 信任来源、构链、吊销、缓存、HTTP |
 | report.cpp / main.cpp | 文本/JSON、CLI 和退出码 |
@@ -312,7 +302,8 @@ verification_tests.cpp 生成根、中间证书、签者/TSA、PE、Catalog、CR
 输入上限 1 GiB，PE 证书表最多 8 MiB、32 条记录。内嵌签名累计解析上限 16 MiB，
 嵌套深度 4，签名总数 16，每条最多 8 个签名者和 64 张证书，每签者最多 64 个时间戳。
 签名属性最多 128 项、编码长度最多 256 KiB。安装包和应用包限制为 10000 个条目和
-128 MiB 展开数据，脚本最多 16 MiB，RDP 最多 8 MiB。
+128 MiB 展开数据。应用包和子包共用额度，块映射和内容类型 XML 各限 8 MiB。
+脚本最多 16 MiB，RDP 最多 8 MiB。
 解析元数据预算 16 MiB（最坏 JSON 转义估算），字段最大 4 KiB。
 Catalog 扫描最多 100000 文件；网络仅 HTTP/HTTPS、最多 3 次重定向、
 每链最多 32 请求，响应大小及累计时间受限。文件当前整体读取。
@@ -326,8 +317,7 @@ Catalog 扫描最多 100000 文件；网络仅 HTTP/HTTPS、最多 3 次重定�
 ## English overview
 
 An independent C++17 / OpenSSL 3 / libcurl Authenticode analyzer and verifier.
-Standalone catalogs and WIM/ESD are included. Configure with
-`-DPESIGN_EXTENDED_FORMATS=ON` and a recent Rust toolchain for CAB, MSI,
+Build with zlib and Expat. All builds support standalone catalogs, WIM/ESD, CAB, MSI,
 AppX/MSIX, scripts and RDP. RDP verification covers only the listed settings.
 Use `--offline-roots` for exclusive PEM roots and `--revoked-certificates` for
 a local signer fingerprint list. File verification requires all signers to pass.
