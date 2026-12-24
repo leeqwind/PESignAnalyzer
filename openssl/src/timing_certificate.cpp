@@ -241,6 +241,34 @@ const EVP_MD* reference_digest(Reader& id) {
 
 } // namespace
 
+void diagnose_timing_v1(Bytes token, TS_TST_INFO* info, Bytes signing_certificate,
+                        std::vector<std::string>& failures) {
+    if (!is_oid(TS_TST_INFO_get_policy_id(info), "1.3.6.1.4.1.601.10.3.1")) return;
+    try {
+        require(signing_certificate.size <= max_signed_metadata, "Timing ESS metadata limit exceeded");
+        // OpenSSL has already decoded the attribute and checked the first TSA ID.
+        // With several additional IDs we cannot attribute a failure to one AC.
+        auto ids = Reader{signing_certificate}.single().enter();
+        ids.take(0x30);
+        if (!ids.more()) return;
+        auto ref = ids.enter();
+        if (ids.more()) {
+            failures.emplace_back("ESS v1: Multiple additional references could not all be resolved");
+            return;
+        }
+        const auto expected = ref.take(4).content;
+        require(expected.size == 20, "Invalid SHA-1 digest length");
+        const auto ac = timing_certificate(token);
+        if (matches(EVP_sha1(), ac, expected))
+            failures.emplace_back("ESS v1 SHA-1 digest matches the attached timing attribute certificate. "
+                                  "SHA-2 ESSCertIDv2 binding is required for timing metadata.");
+        else
+            failures.emplace_back("ESS v1 SHA-1 digest mismatch with the attached timing attribute certificate");
+    } catch (const ParseError& error) {
+        failures.emplace_back(std::string("ESS v1: ") + error.what());
+    }
+}
+
 bool resolve_timing_reference(Bytes token, TS_TST_INFO* info, X509* tsa, X509* issuer,
                               Bytes signing_certificate_v2, Buffer& x509_references,
                               std::vector<std::string>& failures) {

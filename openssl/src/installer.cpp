@@ -151,6 +151,10 @@ class CompoundFile {
                 check(e.stream, "Invalid extended installer signature");
                 data.enhanced = true;
                 read_stream(e.offset, false, data.metadata_hash);
+                // Excluded from its own metadata, but hashed as a normal stream
+                // at this position. Encoded MSI names can sort before U+0005.
+                limit(data.metadata_hash.size() <= EVP_MAX_MD_SIZE);
+                append(data.content, data.metadata_hash, 0, data.metadata_hash.size());
                 continue;
             }
             append(data.metadata, e.name, 0, e.name.size());

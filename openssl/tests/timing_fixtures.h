@@ -8,7 +8,8 @@ enum class TimingCase {
     valid, mixed, sha384, weak_id, missing, duplicate, changed, wrong_holder, wrong_name, wrong_issuer, wrong_serial,
     wrong_reference_issuer, expired, not_yet_valid, shifted_validity, sha1_signature, short_signature, shifted_legacy,
     unknown_attribute, unknown_policy, wrong_path,
-    wrong_first, wrong_imprint, standard, wrong_tag, fractional_expiry, malformed_bits
+    wrong_first, wrong_imprint, standard, wrong_tag, fractional_expiry, malformed_bits,
+    v1_match, v1_changed, v1_missing, v1_wrong_first
 };
 
 inline Bytes join(std::initializer_list<Bytes> fields) {
@@ -84,8 +85,10 @@ inline void attach_timing(PKCS7* p7, const Fixtures& f, TimingCase test) {
     // Shift only the attached validity period. The signed ESS digest still binds the original DER.
     const auto attached = shifted ? make_info(when("20260102080000Z"), when("20260103080000Z")) : info;
     auto choice = tlv(0xa1, join({attached, alg, bits}));
-    if (test == TimingCase::changed) choice.back() ^= 1;
-    auto reference = tlv(4, hash(test == TimingCase::wrong_tag ? choice : ac));
+    const bool v1 = test == TimingCase::v1_match || test == TimingCase::v1_changed ||
+                    test == TimingCase::v1_missing || test == TimingCase::v1_wrong_first;
+    if (test == TimingCase::changed || test == TimingCase::v1_changed) choice.back() ^= 1;
+    auto reference = tlv(4, hash(test == TimingCase::wrong_tag ? choice : ac, v1 ? EVP_sha1() : EVP_sha256()));
     if (test == TimingCase::sha384 || test == TimingCase::weak_id) {
         const auto* md = test == TimingCase::sha384 ? EVP_sha384() : EVP_sha1();
         const auto alg_id = tlv(0x30, der(OBJ_nid2obj(EVP_MD_get_type(md)), i2d_ASN1_OBJECT));
@@ -103,10 +106,10 @@ inline void attach_timing(PKCS7* p7, const Fixtures& f, TimingCase test) {
     if (test == TimingCase::wrong_imprint) value.front() ^= 1;
     auto token = timestamp(f.tsa.get(), f.tsa_key.get(), f.intermediate.get(), value,
         test == TimingCase::fractional_expiry ? "20260102030405.001Z" : "20260102030405Z",
-        false, test == TimingCase::wrong_first ? f.code.get() : nullptr,
+        false, test == TimingCase::wrong_first || test == TimingCase::v1_wrong_first ? f.code.get() : nullptr,
         test == TimingCase::mixed ? f.intermediate.get() : test == TimingCase::wrong_path ? f.code.get() : nullptr,
-        false, ids, test == TimingCase::unknown_policy ? "1.2.3.4.5" : "1.3.6.1.4.1.601.10.3.1");
-    if (test != TimingCase::missing) token = add_timing_certificate(token, choice);
+        false, ids, test == TimingCase::unknown_policy ? "1.2.3.4.5" : "1.3.6.1.4.1.601.10.3.1", v1);
+    if (test != TimingCase::missing && test != TimingCase::v1_missing) token = add_timing_certificate(token, choice);
     unsigned_attribute(primary, test == TimingCase::standard ? "1.2.840.113549.1.9.16.2.14" : timestamp_oid, token);
 }
 

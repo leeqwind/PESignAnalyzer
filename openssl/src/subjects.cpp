@@ -148,17 +148,11 @@ void AnalysisContext::compute_subject_digest(const Bytes& bytes, const std::stri
         if (!format.legacy_content.empty())
             digests.emplace("ansi:" + oid, formats::hash(md, format.legacy_content));
     } else if (subject == "installer") {
-        formats::Hash hash(md);
-        if (format.enhanced) {
-            auto metadata = formats::hash(md, format.metadata);
-            if (metadata != format.metadata_hash) {
-                digests.emplace(oid, Bytes{});
-                return;
-            }
-            hash.update(metadata);
+        if (format.enhanced && formats::hash(md, format.metadata) != format.metadata_hash) {
+            digests.emplace(oid, Bytes{});
+            return;
         }
-        hash.update(format.content);
-        digest = hash.finish();
+        digest = formats::hash(md, format.content);
     } else throw ParseError("Unsupported subject digest");
     digests.emplace(oid, std::move(digest));
 }

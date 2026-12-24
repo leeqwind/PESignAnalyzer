@@ -56,6 +56,10 @@ PKCS#7、证书链、时间戳与吊销均由同一套 OpenSSL 代码验证。
 `Options::filename_hint`，例如 `"sample.msi"`。
 脚本扩展名包括 ps1、psd1、psm1、ps1xml、psc1、cdxml、mof、js、jse、vbs、vbe、wsf。
 
+增强 MSI 单独校验 `MsiDigitalSignatureEx` 中的元数据摘要。计算内容摘要时，
+该流按原始 UTF-16LE 名称字节的排序位置参与计算，即使有其他流排在它之前。
+签名流 `DigitalSignature` 本身不参与内容摘要。
+
 ### Linux（Ubuntu / Debian）
 
 ```sh
@@ -161,6 +165,9 @@ Linux/macOS 需提供 Catalog 或目录，可直接验证从 Windows 复制的�
 Catalog 的内容类型 1.3.6.1.4.1.311.10.1 表示 CTL，属于正常格式；
 其成员摘要不在 SpcIndirectDataContent 中，文本输出不显示 imageDigestAlgorithm 和 embeddedDigest。
 JSON 的 digestAlgorithm 和 embeddedDigest 元数据仍为空，验证结果由 verification.contentDigest 表示。
+对 Microsoft v1 Catalog 的旧式成员标识，要求以 NUL 结尾的 UTF-16LE 十六进制标签、
+同一条目中唯一的 PE SpcIndirectDataContent 的 SHA-1 值，以及文件的 Authenticode
+摘要三者一致。手动指定和自动发现使用相同的成员检查。成员匹配后仍验证 Catalog 签名。
 
 Windows 上默认显示系统文件的签名者完整链及根证书；加上 --verify 执行验证：
 
@@ -201,6 +208,11 @@ PESignAnalyzerOpenSSL --json --offline-roots roots.pem --revoked-certificates re
 - 签者链检查代码签名用途；RFC 3161 TSA 叶证书要求唯一的 timeStamping EKU，
   PKCS#9 叶证书也必须允许时间戳用途。兼容 Microsoft 非 critical EKU 的时间戳。
   可信时间戳允许在历史时刻验证签者链。
+- 对旧版 Windows PKCS#9 副署，只有具备 signingTime、contentType=data 和正确
+  messageDigest 的三个签名属性，才检查 `CRYPT_NOHASHOID` 编码。要求 rsaEncryption、
+  至少 2048 位密钥、完整 PKCS#1 v1.5 填充和签名属性集摘要。仅 SHA-1 兼容路径
+  可继续验证 TSA 用途和信任链。MD5 的这种编码只报告核对结果，不用于建立可信时间。
+  此兼容处理不适用于主签名、RFC 3161 或 RSA-PSS。
 - Microsoft Authenticode 时间戳 OID 默认使用原 Windows 兼容语义：ESS 第一项必须
   绑定实际 TSA 签名证书，额外 ESS 证书/属性证书引用不强制决定信任。
   此类兼容情况在 details 中明确输出。--strict-timestamps 要求全部额外引用满足约束，
@@ -214,6 +226,9 @@ PESignAnalyzerOpenSSL --json --offline-roots roots.pem --revoked-certificates re
   摘要始终按所附证书计算，不调整有效期或重试其他时区。
   首项和所有其余公钥证书引用仍须通过 OpenSSL 链匹配。严格模式拒绝缺失、
   重复、未知或不一致的引用。
+- 若计时令牌只使用 ESS v1，且额外引用无法通过公钥证书链检查，单个额外引用
+  会报告随附属性证书缺失、SHA-1 摘要不符或摘要相符但缺少 SHA-2 绑定。
+  多个额外引用无法明确归因时单独说明。诊断结果不会授予信任或移除约束。
 - 计时属性证书只作为 TSA 已签名摘要绑定的元数据。此检查不独立验证属性签发机构的签名，
   不采信属性授权，也不将属性证书加入证书链或信任库。
 - none 不查吊销、不联网、不读取本工具的中间证书缓存；
@@ -340,6 +355,12 @@ Its issuer signature is not independently verified. It conveys no authorization
 and never supplies trust anchors or public-key chain candidates.
 Strict mode reports validity, signature profile and ESS digest failures separately
 when the certificate can be parsed. Any of these failures rejects the timestamp.
+ESS v1 timing attribute comparisons are diagnostic only. Legacy Windows
+CRYPT_NOHASHOID encoding is checked only for PKCS#9 countersignatures with
+bound signed attributes. The MD5 variant cannot establish a trusted time.
+Enhanced MSI content includes the verified metadata hash stream in sorted order.
+Legacy Microsoft v1 catalog tags must match both the PE indirect digest in the
+same entry and the computed file digest.
 It supports embedded/catalog signatures, multiple/nested signers, image integrity,
 cryptographic signatures, RFC 3161/PKCS#9 timestamps, certificate chains, and
 cached/online CRL/OCSP. Native APIs supply Windows/macOS trust settings; OpenSSL

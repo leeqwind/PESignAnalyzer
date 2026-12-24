@@ -89,6 +89,23 @@ void installers(const Fixtures& fixtures) {
     };
     sign(verification_fixture::concat(expected, content));
     check(analyze(fixtures, b, "test.msi").status == "valid", "Enhanced MSI");
+    // An encoded stream name can sort before U+0005 MsiDigitalSignatureEx.
+    // Its content must then precede the independently verified metadata hash.
+    auto original = b;
+    put16(b, 1024 + 128, 0x3801);
+    put16(metadata, 20, 0x3801);
+    const auto sorted_hash = hash(EVP_sha256(), metadata);
+    std::copy(sorted_hash.begin(), sorted_hash.end(), b.begin() + 2112);
+    auto sorted = content;
+    sorted.insert(sorted.begin() + 1, sorted_hash.begin(), sorted_hash.end());
+    sign(sorted);
+    check(analyze(fixtures, b, "sorted.msi").verification.overall == "valid", "MSI metadata stream order");
+    b[2048] ^= 1;
+    check(analyze(fixtures, b, "sorted.msi").verification.overall == "invalid", "MSI leading stream changed");
+    b[2048] ^= 1;
+    sign(verification_fixture::concat(sorted_hash, content));
+    check(analyze(fixtures, b, "sorted.msi").verification.overall == "invalid", "MSI accepted unsorted prefix");
+    b = std::move(original);
     b[2112] ^= 1;
     check(analyze(fixtures, b, "test.msp").status == "invalid", "Incorrect MSI metadata hash");
     put32(b, 1024 + 2 * 128 + 72, none);

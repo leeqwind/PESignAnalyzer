@@ -218,14 +218,32 @@ bool pss_parameters(EVP_PKEY_CTX* context, const X509_ALGOR* algorithm, const EV
         EVP_PKEY_CTX_set_rsa_pss_saltlen(context, static_cast<int>(salt)) > 0;
 }
 
-bool verify_signature_value(PKCS7_SIGNER_INFO* signer, X509* certificate,
-                            const EVP_MD* md, Bytes content) {
-    if (!signer || !certificate || !signer->digest_enc_alg || !md) return false;
+// Windows CRYPT_NOHASHOID signs the entire digest of the signed SET using
+// PKCS#1 v1.5 padding without a DigestInfo wrapper. OpenSSL still checks
+// the full RSA signature, padding, digest length and digest bytes.
+bool verify_counter_digest(EVP_PKEY* key, const EVP_MD* md, Bytes content, Bytes signature) {
+    const int nid = EVP_MD_get_type(md);
+    if ((nid != NID_sha1 && nid != NID_md5) || EVP_PKEY_get_bits(key) < 2048 ||
+        signature.size != static_cast<std::size_t>(EVP_PKEY_get_size(key))) return false;
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int size = 0;
+    Handle<EVP_PKEY_CTX, EVP_PKEY_CTX_free> ctx(EVP_PKEY_CTX_new(key, nullptr), EVP_PKEY_CTX_free);
+    return ctx && EVP_Digest(content.data, content.size, digest, &size, md, nullptr) == 1 &&
+           EVP_PKEY_verify_init(ctx.get()) == 1 &&
+           EVP_PKEY_CTX_set_rsa_padding(ctx.get(), RSA_PKCS1_PADDING) == 1 &&
+           EVP_PKEY_verify(ctx.get(), signature.data, signature.size, digest, size) == 1;
+}
+
+enum class SignatureCheck { invalid, standard, windows_counter };
+
+SignatureCheck verify_signature_value(PKCS7_SIGNER_INFO* signer, X509* certificate,
+                                      const EVP_MD* md, Bytes content, bool legacy_counter) {
+    if (!signer || !certificate || !signer->digest_enc_alg || !md) return SignatureCheck::invalid;
     const Bytes signature = bytes(signer->enc_digest);
-    if (!signature.data || signature.size > 16384) return false;
+    if (!signature.data || signature.size > 16384) return SignatureCheck::invalid;
     Handle<EVP_PKEY, EVP_PKEY_free> key(X509_get_pubkey(certificate), EVP_PKEY_free);
     Handle<EVP_MD_CTX, EVP_MD_CTX_free> context(EVP_MD_CTX_new(), EVP_MD_CTX_free);
-    if (!key || !context) return false;
+    if (!key || !context) return SignatureCheck::invalid;
     const ASN1_OBJECT* algorithm = nullptr;
     X509_ALGOR_get0(&algorithm, nullptr, nullptr, signer->digest_enc_alg);
     const int nid = algorithm ? OBJ_obj2nid(algorithm) : NID_undef;
@@ -233,18 +251,22 @@ bool verify_signature_value(PKCS7_SIGNER_INFO* signer, X509* certificate,
     const bool pss = nid == NID_rsassaPss;
     int signature_digest = NID_undef, signature_key = NID_undef;
     if (nid == NID_rsaEncryption) {
-        if (key_type != EVP_PKEY_RSA || !null_parameters(signer->digest_enc_alg)) return false;
+        if (key_type != EVP_PKEY_RSA || !null_parameters(signer->digest_enc_alg)) return SignatureCheck::invalid;
     } else if (pss) {
-        if (key_type != EVP_PKEY_RSA && key_type != EVP_PKEY_RSA_PSS) return false;
+        if (key_type != EVP_PKEY_RSA && key_type != EVP_PKEY_RSA_PSS) return SignatureCheck::invalid;
     } else {
         if (!OBJ_find_sigid_algs(nid, &signature_digest, &signature_key) ||
             signature_digest != EVP_MD_get_type(md) || signature_key != key_type ||
-            !null_parameters(signer->digest_enc_alg)) return false;
+            !null_parameters(signer->digest_enc_alg)) return SignatureCheck::invalid;
     }
     EVP_PKEY_CTX* key_context = nullptr;
     if (EVP_DigestVerifyInit(context.get(), &key_context, md, nullptr, key.get()) <= 0 ||
-        (pss && !pss_parameters(key_context, signer->digest_enc_alg, md))) return false;
-    return EVP_DigestVerify(context.get(), signature.data, signature.size, content.data, content.size) == 1;
+        (pss && !pss_parameters(key_context, signer->digest_enc_alg, md))) return SignatureCheck::invalid;
+    const auto status = EVP_DigestVerify(context.get(), signature.data, signature.size, content.data, content.size);
+    if (status == 1) return SignatureCheck::standard;
+    if (status != 0 || !legacy_counter || nid != NID_rsaEncryption ||
+        !verify_counter_digest(key.get(), md, content, signature)) return SignatureCheck::invalid;
+    return SignatureCheck::windows_counter;
 }
 
 bool verify_signer(PKCS7_SIGNER_INFO* signer, X509* certificate, Bytes content,
@@ -265,6 +287,7 @@ bool verify_signer(PKCS7_SIGNER_INFO* signer, X509* certificate, Bytes content,
     // Attribute binding and the public-key signature are independent observations.
     verification.signed_content = "invalid";
     std::vector<unsigned char> encoded_attributes;
+    bool legacy_counter = false;
     {
         bool valid = true;
         const ASN1_TYPE* imprint = single_attribute(signer->auth_attr, NID_pkcs9_messageDigest, valid);
@@ -279,7 +302,11 @@ bool verify_signer(PKCS7_SIGNER_INFO* signer, X509* certificate, Bytes content,
             (!countersignature && (!type || type->type != V_ASN1_OBJECT ||
                 !content_type || OBJ_cmp(type->value.object, content_type)))) {
             detail(verification, "Signed messageDigest or contentType does not match the signed content");
-        } else verification.signed_content = "valid";
+        } else {
+            verification.signed_content = "valid";
+            // legacy() has already required a unique, valid signingTime.
+            legacy_counter = countersignature && type && count == 3;
+        }
         if (!certificate) {
             detail(verification, "Signer certificate is missing or ambiguous");
             return false;
@@ -298,13 +325,21 @@ bool verify_signer(PKCS7_SIGNER_INFO* signer, X509* certificate, Bytes content,
         content = {encoded_attributes.data(), encoded_attributes.size()};
     }
     ERR_clear_error();
-    const bool valid = verify_signature_value(signer, certificate, md, content);
+    const auto check = verify_signature_value(signer, certificate, md, content, legacy_counter);
+    const bool valid = check != SignatureCheck::invalid;
     if (!valid) {
         const std::string error = errors();
         detail(verification, "Signature value verification failed" + (error.empty() ? std::string() : ": " + error));
     }
     ERR_clear_error();
     verification.signature_value = valid ? "valid" : "invalid";
+    if (check == SignatureCheck::windows_counter) {
+        detail(verification, "Verified Windows PKCS9 CRYPT_NOHASHOID countersignature over signed attributes");
+        if (EVP_MD_get_type(md) == NID_md5) {
+            detail(verification, "MD5 CRYPT_NOHASHOID countersignatures cannot establish a trusted signing time");
+            return false;
+        }
+    }
     return valid && verification.signed_content == "valid";
 }
 
@@ -406,8 +441,12 @@ bool check_ess(CMS_SignerInfo* signer, const ChainResult& verified_chain, bool o
         certificate.release();
     }
     if (OSSL_ESS_check_signing_certs(first.get(), second.get(), candidates.get(), 1) == 1) return true;
-    if (only_signer || !timing || !v2 || verified_chain.status != "trusted" ||
+    if (only_signer || !timing || verified_chain.status != "trusted" ||
         verified_chain.revocation == "revoked" || sk_X509_num(candidates.get()) < 2) return false;
+    if (!v2) {
+        diagnose_timing_v1(timing->token, timing->info, attribute_bytes(v1), timing->failures);
+        return false;
+    }
 
     // An AC cannot be added to the X.509 trust path. Resolve its signed
     // reference separately, then require OpenSSL to verify everything else.
@@ -558,7 +597,8 @@ TimestampResult legacy(Bytes raw, Bytes original_signature, STACK_OF(X509)* bag,
     }
     const ChainResult chain = verify_chain(certificate, bag, options, result.time, true, crls, false);
     result.revocation = chain.revocation;
-    result.details = chain.details;
+    result.details = std::move(verification.details);
+    result.details.insert(result.details.end(), chain.details.begin(), chain.details.end());
     result.status = chain.status == "trusted" && chain.revocation != "revoked" ? "valid" : "untrusted";
     return result;
 }

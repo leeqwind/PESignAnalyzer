@@ -152,14 +152,35 @@ void attach_timestamp(PKCS7* p7, const Fixtures& fixtures, X509* tsa = nullptr,
                                   fixtures.intermediate.get(), signature_value, time, key_id);
     unsigned_attribute(primary, timestamp_oid, token);
 }
+// Reproduce the Windows CRYPT_NOHASHOID encoding using OpenSSL's PKCS#1 padding.
+void sign_attribute_digest(PKCS7_SIGNER_INFO* info, EVP_PKEY* key, const EVP_MD* md) {
+    const auto* attrs = reinterpret_cast<const ASN1_VALUE*>(info->auth_attr);
+    const int size = ASN1_item_i2d(attrs, nullptr, ASN1_ITEM_rptr(PKCS7_ATTR_VERIFY));
+    require(size > 0, "encode countersignature attributes");
+    Bytes encoded(size);
+    auto* cursor = encoded.data();
+    require(ASN1_item_i2d(attrs, &cursor, ASN1_ITEM_rptr(PKCS7_ATTR_VERIFY)) == size, "encode SET OF");
+    const auto digest = hash(encoded, md);
+    auto ctx = own<EVP_PKEY_CTX, EVP_PKEY_CTX_free>(EVP_PKEY_CTX_new(key, nullptr), "counter signature");
+    ssl_check(EVP_PKEY_sign_init(ctx.get()) == 1 &&
+              EVP_PKEY_CTX_set_rsa_padding(ctx.get(), RSA_PKCS1_PADDING) == 1, "PKCS1 padding");
+    std::size_t n = EVP_PKEY_get_size(key);
+    Bytes signature(n);
+    ssl_check(EVP_PKEY_sign(ctx.get(), signature.data(), &n, digest.data(), digest.size()) == 1 &&
+              ASN1_OCTET_STRING_set(info->enc_digest, signature.data(), static_cast<int>(n)) == 1,
+              "sign attribute hash");
+}
 void attach_counter(PKCS7* p7, const Fixtures& fixtures, bool mismatch = false, X509* tsa = nullptr,
-                     const char* content_type = nullptr) {
+                     const char* content_type = nullptr, const EVP_MD* legacy_md = nullptr, bool corrupt = false) {
     auto* primary = sk_PKCS7_SIGNER_INFO_value(p7->d.sign->signer_info, 0);
     auto value = signature_bytes(primary);
     if (mismatch) value.front() ^= 1;
     auto temporary = signed_data({0x30, 0x00});
     X509* certificate = tsa ? tsa : fixtures.tsa.get();
-    auto* counter = signer(temporary.get(), certificate, fixtures.tsa_key.get(), value, content_type);
+    auto* counter = signer(temporary.get(), certificate, fixtures.tsa_key.get(), value, content_type,
+                           "260102030405Z", legacy_md ? legacy_md : EVP_sha256());
+    if (legacy_md) sign_attribute_digest(counter, fixtures.tsa_key.get(), legacy_md);
+    if (corrupt) counter->enc_digest->data[0] ^= 1;
     unsigned_attribute(primary, "1.2.840.113549.1.9.6", der(counter, i2d_PKCS7_SIGNER_INFO));
     ssl_check(PKCS7_add_certificate(p7, certificate) == 1, "counter TSA certificate");
 }
@@ -733,6 +754,26 @@ int run(int argc, Char** argv) {
                             "ESS issuerSerial mismatch bypassed a correct first certificate hash");
                 }
             }},
+            {"ESS v1 timing diagnostics never authorize a SHA-1 attribute reference", [&] {
+                auto strict = options(fixtures);
+                strict.strict_timestamps = true;
+                const auto check = [&](TimingCase test, const char* reason) {
+                    const auto bytes = timing_sample(fixtures, test);
+                    const auto result = pesign::analyze_bytes(bytes, strict);
+                    const auto& v = first(result);
+                    require(v.timestamp == "invalid" && v.overall == "invalid", "ESS v1 timing reference accepted");
+                    require(std::count_if(v.details.begin(), v.details.end(), [&](const auto& d) {
+                        return d.find(reason) != std::string::npos;
+                    }) == 1, std::string("missing diagnostic for ") + reason);
+                    const auto normal = pesign::analyze_bytes(bytes, options(fixtures));
+                    require((first(normal).overall == "valid") == (test != TimingCase::v1_wrong_first),
+                            "ESS v1 compatibility changed");
+                };
+                check(TimingCase::v1_match, "ESS v1 SHA-1 digest matches");
+                check(TimingCase::v1_changed, "ESS v1 SHA-1 digest mismatch");
+                check(TimingCase::v1_missing, "ESS v1: Missing timestamp attribute certificate");
+                check(TimingCase::v1_wrong_first, "first ESS certificate binding");
+            }},
             {"PKCS9 countersignature trust and binding", [&] {
                 auto p7 = fixtures.signature(fixtures.expired.get());
                 attach_counter(p7.get(), fixtures);
@@ -743,6 +784,34 @@ int run(int argc, Char** argv) {
                 attach_counter(forged.get(), fixtures, true);
                 require(first(pesign::analyze_bytes(attach(image(), forged.get()), options(fixtures))).overall != "valid",
                         "unbound countersignature was accepted");
+            }},
+            {"Windows legacy PKCS9 encoding is confined to authenticated countersignatures", [&] {
+                auto opts = options(fixtures);
+                opts.strict_timestamps = true;
+                const auto check = [&](const EVP_MD* md, bool mismatch, bool corrupt, X509* tsa, bool expected) {
+                    auto p7 = fixtures.signature(fixtures.expired.get());
+                    attach_counter(p7.get(), fixtures, mismatch, tsa, "1.2.840.113549.1.7.1", md, corrupt);
+                    const auto result = pesign::analyze_bytes(attach(image(), p7.get()), opts);
+                    const auto& v = first(result);
+                    require((v.timestamp == "valid") == expected && (v.overall == "valid") == expected,
+                            "incorrect legacy timestamp verdict");
+                    if (expected) require(std::any_of(v.details.begin(), v.details.end(), [](const auto& line) {
+                        return line.find("CRYPT_NOHASHOID") != std::string::npos;
+                    }), "missing legacy encoding notice");
+                };
+                check(EVP_sha1(), false, false, nullptr, true);
+                check(EVP_sha1(), true, false, nullptr, false);
+                check(EVP_sha1(), false, true, nullptr, false);
+                check(EVP_sha1(), false, false, fixtures.bad_tsa.get(), false);
+                check(EVP_md5(), false, false, nullptr, false);
+                check(EVP_sha256(), false, false, nullptr, false);
+                const auto content = indirect_data(image_hash(image()));
+                auto main = signed_data(content);
+                auto* primary = signer(main.get(), fixtures.code.get(), fixtures.signer_key.get(),
+                                       content_bytes(content), spc_oid, "260102030405Z", EVP_sha1());
+                sign_attribute_digest(primary, fixtures.signer_key.get(), EVP_sha1());
+                const auto result = pesign::analyze_bytes(attach(image(), main.get()), opts);
+                require(first(result).signature_value == "invalid", "legacy encoding accepted on primary signer");
             }},
             {"Authenticode noncritical sole timestamp EKU compatibility", [&] {
                 auto noncritical = own<X509, X509_free>(X509_dup(fixtures.tsa.get()), "duplicate noncritical TSA");
@@ -1149,6 +1218,58 @@ int run(int argc, Char** argv) {
                 write(opts.catalog, der(decoy.get(), i2d_PKCS7));
                 const auto not_member = pesign::analyze_bytes(image(), opts);
                 require(not_member.verification.overall != "valid", "catalog attribute OCTET STRING satisfied membership");
+            }},
+            {"Legacy catalog members require matching UTF-16 tag and signed PE indirect data", [&] {
+                auto opts = options(fixtures);
+                opts.strict_timestamps = true;
+                opts.catalog = fixtures.directory / "legacy.cat";
+                const auto digest = image_hash(image(), false, EVP_sha1());
+                std::string hex;
+                for (auto byte : digest) {
+                    constexpr char digits[] = "0123456789ABCDEF";
+                    hex += digits[byte >> 4];
+                    hex += digits[byte & 15];
+                }
+                const auto tag = utf16(hex + '\0');
+                const auto indirect = [](const Bytes& value) {
+                    return tlv(0x30, concat(oid("1.3.6.1.4.1.311.2.1.4"), tlv(0x31, value)));
+                };
+                const auto attr = indirect(indirect_data(digest, NID_sha1));
+                const auto check = [&](const Bytes& name, const Bytes& fields, bool expected) {
+                    auto p7 = signed_catalog(fixtures, microsoft_ctl({name}, false, fields));
+                    write(opts.catalog, der(p7.get(), i2d_PKCS7));
+                    const auto r = pesign::analyze_bytes(image(), opts);
+                    require((r.verification.overall == "valid") == expected, "legacy catalog binding");
+                    if (expected) {
+                        require(r.signature_type == "cataloged", "missing legacy catalog signature");
+                        auto altered = image();
+                        altered.back() ^= 1;
+                        require(pesign::analyze_bytes(altered, opts).verification.overall != "valid",
+                                "legacy member content not checked");
+                        auto discovery = opts;
+                        discovery.catalog.clear();
+                        discovery.catalog_directories = {fixtures.directory / "legacy-dir"};
+                        std::filesystem::create_directories(discovery.catalog_directories.front());
+                        write(discovery.catalog_directories.front() / "old.cat", der(p7.get(), i2d_PKCS7));
+                        valid(pesign::analyze_bytes(image(), discovery), "legacy catalog discovery");
+                    }
+                };
+                check(tag, attr, true);
+                auto other = digest;
+                other.back() ^= 1;
+                check(tag, indirect(indirect_data(other, NID_sha1)), false);
+                check(tag, indirect(indirect_data(digest, NID_sha256)), false);
+                check(tag, indirect(indirect_data(digest, NID_sha1, "1.3.6.1.4.1.311.2.1.25")), false);
+                check(tag, {}, false);
+                check(tag, concat(attr, attr), false);
+                check(tag, indirect(tlv(4, digest)), false);
+                auto invalid = tag;
+                invalid[1] = 1;
+                check(invalid, attr, false);
+                check(utf16(hex), attr, false);
+                invalid = tag;
+                invalid[0] = invalid[0] == 'A' ? 'B' : 'A';
+                check(invalid, attr, false);
             }},
             {"catalog directory discovery and embedded-only control", [&] {
                 const auto directory = fixtures.directory / "catalogs";

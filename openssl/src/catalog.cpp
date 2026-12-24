@@ -155,6 +155,56 @@ std::filesystem::path discover(const std::vector<std::uint8_t>& pe,
     return {};
 }
 
+bool pair_fields(View input, Element& first, Element& second) {
+    std::size_t cursor = 0;
+    return next(input, cursor, first) && next(input, cursor, second) && cursor == input.size;
+}
+
+bool absent_or_null(View algorithm, std::size_t pos) {
+    Element parameters;
+    return pos == algorithm.size || (next(algorithm, pos, parameters) && parameters.tag == 5 &&
+                                     !parameters.body.size && pos == algorithm.size);
+}
+
+// A Microsoft v1 PE member can use a NUL-terminated UTF-16LE SHA-1 tag.
+// Require the same entry's unique SpcIndirectDataContent to bind the tag
+// to a PE digest. Never search the catalog for arbitrary hash bytes.
+View legacy_pe_member(View tag, View attributes) {
+    if (tag.size != 82 || tag.data[80] || tag.data[81]) return {};
+    std::size_t pos = 0, count = 0;
+    View digest;
+    while (pos < attributes.size) {
+        Element attr, type, values;
+        if (++count > max_attributes || !next(attributes, pos, attr) || attr.tag != 0x30 ||
+            !pair_fields(attr.body, type, values) || values.tag != 0x31) return {};
+        const auto id = oid(type);
+        if (id.empty()) return {};
+        if (id != "1.3.6.1.4.1.311.2.1.4") continue;
+        std::size_t offset = 0;
+        Element indirect, subject, info, image_type, image, algorithm, hash;
+        if (digest.data || !next(values.body, offset, indirect) || offset != values.body.size ||
+            indirect.tag != 0x30 || !pair_fields(indirect.body, subject, info) ||
+            subject.tag != 0x30 || !pair_fields(subject.body, image_type, image) ||
+            oid(image_type) != "1.3.6.1.4.1.311.2.1.15" || image.tag != 0x30 ||
+            info.tag != 0x30 || !pair_fields(info.body, algorithm, hash) ||
+            algorithm.tag != 0x30 || hash.tag != 4 || hash.body.size != 20) return {};
+        Element sha1;
+        offset = 0;
+        if (!next(algorithm.body, offset, sha1) || oid(sha1) != "1.3.14.3.2.26" ||
+            !absent_or_null(algorithm.body, offset)) return {};
+        digest = hash.body;
+    }
+    if (!digest.data) return {};
+    constexpr char hex[] = "0123456789ABCDEF";
+    for (std::size_t i = 0; i < 40; ++i) {
+        const auto nibble = (digest.data[i / 2] >> (i % 2 ? 0 : 4)) & 15;
+        const auto c = tag.data[2 * i];
+        if (tag.data[2 * i + 1] || (c != hex[nibble] &&
+            !(c >= 'a' && c <= 'f' && c - 'a' + 'A' == hex[nibble]))) return {};
+    }
+    return digest;
+}
+
 bool visit_members(View encoded, const pesign_catalog::VisitMember& visit) {
     if (!encoded.data || !encoded.size) return false;
     Element root, field;
@@ -166,8 +216,13 @@ bool visit_members(View encoded, const pesign_catalog::VisitMember& visit) {
     if (field.tag != 0x30) return false; // SubjectUsage.
     std::size_t usage_cursor = 0;
     Element usage;
-    while (usage_cursor < field.body.size)
-        if (!next(field.body, usage_cursor, usage) || oid(usage).empty()) return false;
+    bool microsoft_list = false;
+    while (usage_cursor < field.body.size) {
+        if (!next(field.body, usage_cursor, usage)) return false;
+        const auto id = oid(usage);
+        if (id.empty()) return false;
+        if (id == "1.3.6.1.4.1.311.12.1.1") microsoft_list = true;
+    }
     if (!next(root.body, cursor, field)) return false;
     if (field.tag == 4 && !next(root.body, cursor, field)) return false; // ListIdentifier.
     if (field.tag == 2 && !next(root.body, cursor, field)) return false; // SequenceNumber.
@@ -179,6 +234,8 @@ bool visit_members(View encoded, const pesign_catalog::VisitMember& visit) {
     std::size_t algorithm_cursor = 0;
     if (!next(field.body, algorithm_cursor, algorithm_oid)) return false;
     const auto algorithm = oid(algorithm_oid);
+    const bool legacy_tags = microsoft_list && algorithm == "1.3.6.1.4.1.311.12.1.2" &&
+                             absent_or_null(field.body, algorithm_cursor);
     // Microsoft catalogs use catalog-list-member algorithms, rather than a
     // hash OID. Their entries may mix SHA-1 and SHA-256 subject identifiers.
     const bool catalog_algorithm = algorithm == "1.3.6.1.4.1.311.12.1.2" ||
@@ -202,9 +259,12 @@ bool visit_members(View encoded, const pesign_catalog::VisitMember& visit) {
         if (entry_cursor < entry.body.size &&
             (!next(entry.body, entry_cursor, attributes) || attributes.tag != 0x31 ||
              entry_cursor != entry.body.size)) return false;
-        // Only CTLEntry subjectIdentifier may match; unrelated OCTET STRINGs
-        // in attributes, certificates or unsigned data can never satisfy this.
         const auto size = identifier.body.size;
+        if (size == 82 && legacy_tags) {
+            const auto hash = legacy_pe_member(identifier.body, attributes.body);
+            if (hash.data) visit(hash.data, hash.size);
+            continue;
+        }
         if (size != 20 && size != 32 && size != 48 && size != 64) continue;
         if (catalog_algorithm || size == expected) visit(identifier.body.data, size);
     }

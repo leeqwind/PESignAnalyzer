@@ -334,7 +334,7 @@ inline Bytes timestamp(X509* cert, EVP_PKEY* key, X509* intermediate, const Byte
                        const char* time = "20260102030405Z", bool key_id = false,
                        X509* bound_cert = nullptr, X509* extra_reference = nullptr,
                        bool wrong_issuer_serial = false, const Bytes& extra_ids = {},
-                       const char* policy = "1.2.3.4.5") {
+                       const char* policy = "1.2.3.4.5", bool ess_v1 = false) {
     const auto content = timestamp_info(signature, time, policy);
     auto cms = own<CMS_ContentInfo, CMS_ContentInfo_free>(
         CMS_sign(nullptr, nullptr, nullptr, nullptr, CMS_PARTIAL | CMS_BINARY), "CMS timestamp");
@@ -348,9 +348,16 @@ inline Bytes timestamp(X509* cert, EVP_PKEY* key, X509* intermediate, const Byte
         extra_reference ? sk_X509_new_null() : nullptr, free_references);
     if (extra_reference)
         ssl_check(references && sk_X509_push(references.get(), extra_reference) > 0, "ESS extra reference");
-    auto ess = own<ESS_SIGNING_CERT_V2, ESS_SIGNING_CERT_V2_free>(
-        OSSL_ESS_signing_cert_v2_new_init(EVP_sha256(), bound_cert ? bound_cert : cert, references.get(), 1), "ESS binding");
-    auto ess_bytes = der(ess.get(), i2d_ESS_SIGNING_CERT_V2);
+    Bytes ess_bytes;
+    if (ess_v1) {
+        auto ess = own<ESS_SIGNING_CERT, ESS_SIGNING_CERT_free>(
+            OSSL_ESS_signing_cert_new_init(bound_cert ? bound_cert : cert, references.get(), 1), "ESS v1 binding");
+        ess_bytes = der(ess.get(), i2d_ESS_SIGNING_CERT);
+    } else {
+        auto ess = own<ESS_SIGNING_CERT_V2, ESS_SIGNING_CERT_V2_free>(
+            OSSL_ESS_signing_cert_v2_new_init(EVP_sha256(), bound_cert ? bound_cert : cert, references.get(), 1), "ESS binding");
+        ess_bytes = der(ess.get(), i2d_ESS_SIGNING_CERT_V2);
+    }
     if (!extra_ids.empty()) {
         const auto ids = content_bytes(content_bytes(ess_bytes));
         ess_bytes = tlv(0x30, tlv(0x30, concat(ids, extra_ids)));
@@ -361,7 +368,7 @@ inline Bytes timestamp(X509* cert, EVP_PKEY* key, X509* intermediate, const Byte
             "ESS fixture does not end in a one-byte issuerSerial");
         ess_bytes.back() ^= 1; // Keep certHash exact, change only the referenced serial number.
     }
-    ssl_check(CMS_signed_add1_attr_by_NID(cms_signer, NID_id_smime_aa_signingCertificateV2,
+    ssl_check(CMS_signed_add1_attr_by_NID(cms_signer, ess_v1 ? NID_id_smime_aa_signingCertificate : NID_id_smime_aa_signingCertificateV2,
         V_ASN1_SEQUENCE, ess_bytes.data(), static_cast<int>(ess_bytes.size())) == 1, "ESS attribute");
     if (intermediate) ssl_check(CMS_add1_cert(cms.get(), intermediate) == 1, "CMS intermediate");
     auto input = own<BIO, BIO_free_all>(BIO_new_mem_buf(content.data(), static_cast<int>(content.size())),
