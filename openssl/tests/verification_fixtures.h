@@ -512,8 +512,9 @@ struct Fixtures {
     }
 };
 
-inline Bytes signed_digest(const Fixtures& fixtures, const Bytes& digest, const char* subject_oid) {
-    const auto content = indirect_data(digest, NID_sha256, subject_oid);
+inline Bytes signed_digest(const Fixtures& fixtures, const Bytes& digest, const char* subject_oid,
+                           int digest_nid = NID_sha256) {
+    const auto content = indirect_data(digest, digest_nid, subject_oid);
     auto p7 = signed_data(content);
     signer(p7.get(), fixtures.code.get(), fixtures.signer_key.get(), content_bytes(content));
     ssl_check(PKCS7_add_certificate(p7.get(), fixtures.intermediate.get()) == 1, "issuer");

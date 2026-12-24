@@ -523,6 +523,50 @@ int run(int argc, Char** argv) {
                 require(bad.status == "invalid" && first(bad).cms_signature == "valid" &&
                     !bad.signatures.at(0).signers.at(0).certificate_sha256.empty(), "script evidence lost");
             }},
+            {"WSH MD5 evidence distinguishes a mismatch from an unsupported match", [&] {
+                auto opts = options(fixtures);
+                opts.filename_hint = "example.vbs";
+                auto body = utf16("' test");
+                body.insert(body.end(), {0x2d, 0x4e}); // One more UTF-16 code unit.
+                auto digest = [](Bytes text, const EVP_MD* md) {
+                    const auto length = text.size();
+                    text.resize(length + 4);
+                    put32(text, length, static_cast<std::uint32_t>(length / 2));
+                    return hash(text, md);
+                };
+                const auto script = [&](const Bytes& claim, int nid) {
+                    const auto sig = signed_digest(fixtures, claim, "1.3.6.1.4.1.311.2.1.30", nid);
+                    return concat(concat(Bytes{0xff, 0xfe}, body), utf16(
+                        "\r\n'' SIG '' Begin signature block\r\n'' SIG '' " + base64(sig) +
+                        "\r\n'' SIG '' End signature block\r\n"));
+                };
+                valid(pesign::analyze_bytes(script(digest(body, EVP_sha256()), NID_sha256), opts), "WSH SHA256");
+                const auto md5 = digest(body, EVP_md5());
+                const auto bytes = script(md5, NID_md5);
+                for (bool strict : {false, true}) {
+                    opts.strict_timestamps = strict;
+                    const auto match = pesign::analyze_bytes(bytes, opts);
+                    require(first(match).content_digest == "unsupported" && first(match).cms_signature == "valid" &&
+                            match.verification.overall == "invalid" &&
+                            match.signatures.at(0).computed_digest == pesign::detail::hex_bytes(md5) &&
+                            match.issues.at(0).code == "signature_verification_incomplete", "WSH MD5 match trusted or misreported");
+                    auto changed = bytes;
+                    changed[6] ^= 1;
+                    auto edited = body;
+                    edited[4] ^= 1;
+                    const auto bad = pesign::analyze_bytes(changed, opts);
+                    require(first(bad).content_digest == "invalid" && first(bad).cms_signature == "valid" &&
+                            bad.verification.overall == "invalid" && bad.issues.at(0).code == "image_digest_mismatch" &&
+                            bad.signatures.at(0).embedded_digest == pesign::detail::hex_bytes(md5) &&
+                            bad.signatures.at(0).computed_digest == pesign::detail::hex_bytes(digest(edited, EVP_md5())),
+                            "WSH MD5 mismatch lacks measured evidence");
+                }
+                auto truncated = bytes;
+                truncated.resize(truncated.size() - 4);
+                const auto broken = pesign::analyze_bytes(truncated, opts);
+                require(first(broken).content_digest == "error" && broken.signatures.at(0).computed_digest.empty() &&
+                        broken.verification.overall == "invalid", "WSH missing CRLF reported as MD5 mismatch");
+            }},
             {"detached RDP signs only the declared settings", [&] {
                 auto opts = options(fixtures);
                 opts.filename_hint = "test.rdp";
@@ -1517,6 +1561,71 @@ int run(int argc, Char** argv) {
                 write(opts.catalog, der(decoy.get(), i2d_PKCS7));
                 const auto not_member = pesign::analyze_bytes(image(), opts);
                 require(not_member.verification.overall != "valid", "catalog attribute OCTET STRING satisfied membership");
+            }},
+            {"Independent catalog evidence never substitutes for embedded verification", [&] {
+                auto opts = options(fixtures);
+                opts.verify = false; // Explicit comparison implies verification.
+                opts.catalog_evidence = fixtures.directory / "compare.cat";
+                auto primary = fixtures.signature();
+                const auto good = attach(image(), primary.get());
+                sk_PKCS7_SIGNER_INFO_value(primary->d.sign->signer_info, 0)->enc_digest->data[0] ^= 1;
+                const auto bad = attach(image(), primary.get());
+                const auto digest = image_hash(image());
+                const auto attr = [](const Bytes& indirect) {
+                    return tlv(0x30, concat(oid("1.3.6.1.4.1.311.2.1.4"), tlv(0x31, indirect)));
+                };
+                const auto pe_attr = attr(indirect_data(digest));
+                const auto save = [&](const std::vector<Bytes>& members, const Bytes& fields, bool damage = false) {
+                    auto cat = signed_catalog(fixtures, microsoft_ctl(members, true, fields));
+                    if (damage) sk_PKCS7_SIGNER_INFO_value(cat->d.sign->signer_info, 0)->enc_digest->data[0] ^= 1;
+                    write(opts.catalog_evidence, der(cat.get(), i2d_PKCS7));
+                };
+                save({digest}, pe_attr);
+                const auto r = pesign::analyze_bytes(bad, opts);
+                require(r.verification.overall == "invalid" && first(r).signature_value == "invalid" &&
+                        r.signature_type == "embedded" && r.catalog_file.empty() && r.signatures.size() == 1 &&
+                        r.catalog_evidence && r.catalog_evidence->verification.overall == "valid" &&
+                        r.catalog_evidence->member_sha256 == r.authentihash_sha256 &&
+                        r.catalog_evidence->digest_kind == "authenticode", "catalog rescued a bad embedded signature");
+                require(pesign::to_json(r).find("\"catalogEvidence\":{") != std::string::npos &&
+                        pesign::to_text(r).find("Independent catalog evidence") != std::string::npos,
+                        "missing supplemental evidence");
+                const auto plain = pesign::analyze_bytes(bad, options(fixtures));
+                require(!plain.catalog_evidence && pesign::to_json(plain).find("catalogEvidence") == std::string::npos,
+                        "unsolicited catalog comparison");
+                opts.strict_timestamps = true;
+                const auto reject = [&] {
+                    const auto report = pesign::analyze_bytes(good, opts);
+                    require(report.verification.overall == "valid" && report.catalog_evidence &&
+                            report.catalog_evidence->verification.overall == "invalid", "unbound catalog member accepted");
+                };
+                const Bytes other(32, 7);
+                save({other}, pe_attr); reject();
+                save({digest}, {}); reject();
+                save({digest}, attr(indirect_data(other))); reject();
+                save({digest}, attr(indirect_data(digest, NID_sha1))); reject();
+                save({digest}, concat(pe_attr, pe_attr)); reject();
+                save({digest, digest}, pe_attr); reject();
+                save({digest}, pe_attr, true); reject();
+                opts.filename_hint = "example.vbs";
+                auto script = concat(Bytes{0xff, 0xfe}, utf16("' test\r\n"));
+                const auto flat = hash(script);
+                const auto subject = tlv(0x30, concat(oid("1.3.6.1.4.1.311.2.1.25"), Bytes{0xa2, 2, 0x80, 0}));
+                const auto algorithm = tlv(0x30, concat(oid("2.16.840.1.101.3.4.2.1"), Bytes{5, 0}));
+                const auto flat_attr = attr(tlv(0x30, concat(subject, tlv(0x30, concat(algorithm, tlv(4, flat))))));
+                save({flat}, attr(indirect_data(flat)));
+                require(pesign::analyze_bytes(script, opts).catalog_evidence->verification.overall == "invalid",
+                        "script matched a PE subject");
+                save({flat}, flat_attr);
+                const auto unsigned_script = pesign::analyze_bytes(script, opts);
+                require(unsigned_script.status == "unsigned" && unsigned_script.catalog_evidence &&
+                        unsigned_script.catalog_evidence->verification.overall == "valid" &&
+                        unsigned_script.catalog_evidence->digest_kind == "flat", "flat catalog changed script status");
+                script[0] ^= 1;
+                require(pesign::analyze_bytes(script, opts).catalog_evidence->verification.overall == "invalid",
+                        "flat catalog skipped BOM bytes");
+                opts.catalog_evidence = fixtures.directory / "missing.cat";
+                reject();
             }},
             {"Legacy catalog members require matching UTF-16 tag and signed PE indirect data", [&] {
                 auto opts = options(fixtures);

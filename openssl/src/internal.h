@@ -39,6 +39,7 @@ struct AnalysisContext : Options {
     bool allow_overlap = false;
     std::set<std::string> revoked;
     std::vector<std::uint8_t> detached;
+    std::vector<std::uint8_t> catalog_member_sha256;
     SubjectData format;
     std::string subject = "pe";
     std::size_t wim_end = 0, cab_end = 0;

@@ -693,6 +693,13 @@ std::string content_verification(PKCS7* p7, Signature& signature, Bytes encoded,
         return signature.content_type == ctl_oid && catalog_content_valid(encoded.data, encoded.size) ? "valid" : "invalid";
     if (catalog) {
         if (signature.content_type != ctl_oid) { detail(output, "Catalog content type is not Microsoft CTL"); return "invalid"; }
+        if (!options.catalog_evidence.empty()) {
+            signature.computed_digest = hex_bytes(options.catalog_member_sha256);
+            if (catalog_member_bound(encoded.data, encoded.size, options.catalog_member_sha256,
+                                     options.subject == "script")) return "valid";
+            detail(output, "Catalog lacks a unique SHA-256 member with matching subject and indirect digest");
+            return "invalid";
+        }
         static constexpr const char* algorithms[] = {"2.16.840.1.101.3.4.2.1", "1.3.14.3.2.26",
             "2.16.840.1.101.3.4.2.2", "2.16.840.1.101.3.4.2.3"};
         for (const char* algorithm : algorithms) {
@@ -715,7 +722,29 @@ std::string content_verification(PKCS7* p7, Signature& signature, Bytes encoded,
     }
     const auto expected = unhex(signature.embedded_digest);
     if (expected.empty()) return "error";
+    if (options.subject == "script" && !options.format.binding_error.empty()) {
+        detail(output, options.format.binding_error);
+        return "error";
+    }
     try {
+        // Keep legacy script evidence out of the trusted subject digest cache.
+        // Even a matching MD5 claim cannot establish script integrity.
+        if (options.subject == "script" && signature.digest_algorithm.oid == "1.2.840.113549.2.5") {
+            if (expected.size() != 16) {
+                detail(output, "Invalid script MD5 digest length");
+                return "error";
+            }
+            auto measured = formats::hash(EVP_md5(), options.format.content);
+            if (measured != expected && !options.format.legacy_content.empty()) {
+                auto legacy = formats::hash(EVP_md5(), options.format.legacy_content);
+                if (legacy == expected) measured = std::move(legacy);
+            }
+            signature.computed_digest = hex_bytes(measured);
+            const bool match = measured == expected;
+            detail(output, match ? "Script MD5 digest matches (diagnostic only, unsupported for verification)"
+                                 : "Script MD5 digest mismatch (diagnostic only, unsupported for verification)");
+            return match ? "unsupported" : "invalid";
+        }
         const auto& actual = options.digest(pe, signature.digest_algorithm.oid);
         signature.computed_digest = hex_bytes(actual);
         if (actual.size() == expected.size() && CRYPTO_memcmp(actual.data(), expected.data(), actual.size()) == 0)
@@ -733,7 +762,7 @@ std::string content_verification(PKCS7* p7, Signature& signature, Bytes encoded,
         return "invalid";
     } catch (const ParseError& error) {
         detail(output, error.what());
-        return options.subject == "script" ? "invalid" : "unsupported";
+        return "unsupported";
     }
 }
 
@@ -750,7 +779,7 @@ void verify_decoded(PKCS7* p7, std::size_t index, const std::vector<std::uint8_t
     }
     Verification image;
     image.content_digest = has_content ? content_verification(p7, signature, encoded, pe, options, catalog, image) : "error";
-    if (options.subject == "script" && image.content_digest == "valid" &&
+    if (!catalog && options.subject == "script" && image.content_digest == "valid" &&
         (options.format.legacy_only || signature.computed_digest !=
             hex_bytes(options.digest(pe, signature.digest_algorithm.oid)))) {
         analysis.warnings.push_back("BOM-less script digest matches Windows-1252 decoding");

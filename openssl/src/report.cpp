@@ -187,6 +187,17 @@ void certificate_text(std::ostringstream& out, const Certificate& c, const char*
 }
 } // namespace
 
+static std::string catalog_json(const CatalogEvidence& c) {
+    return "{\"file\":" + quote(c.file) + ",\"digestKind\":" + quote(c.digest_kind)
+        + ",\"memberSha256\":" + quote(c.member_sha256)
+        + ",\"verification\":" + quote(c.verification.overall)
+        + ",\"verificationResult\":" + verification(c.verification)
+        + ",\"signatures\":" + array(c.signatures, signature)
+        + ",\"issues\":" + array(c.issues, issue)
+        + ",\"warnings\":" + array(c.warnings, quote)
+        + ",\"errors\":" + array(c.errors, quote) + "}";
+}
+
 std::string to_json(const Analysis& a) {
     return "{\"schemaVersion\":2,\"toolVersion\":" + quote(version)
         + ",\"file\":" + quote(a.file) + ",\"peFormat\":" + quote(a.pe_format)
@@ -199,6 +210,7 @@ std::string to_json(const Analysis& a) {
         + ",\"issues\":" + array(a.issues, issue)
         + ",\"signatureType\":" + quote(a.signature_type)
         + ",\"catalogFile\":" + quote(a.catalog_file)
+        + (a.catalog_evidence ? ",\"catalogEvidence\":" + catalog_json(*a.catalog_evidence) : "")
         + ",\"verification\":" + quote(a.verification.overall)
         + ",\"verificationResult\":" + verification(a.verification)
         + ",\"parseStatus\":" + quote(a.errors.empty() ? "ok" : a.signature_type == "unknown" ? "error" : "partial")
@@ -283,6 +295,16 @@ std::string to_text(const Analysis& a) {
     for (const auto& item : a.issues) out << "issue: " << issue(item) << '\n';
     for (const auto& warning : a.warnings) out << "warning: " << warning << '\n';
     for (const auto& error : a.errors) out << "error: " << error << '\n';
+    if (a.catalog_evidence) {
+        const auto& c = *a.catalog_evidence;
+        out << "\n[Independent catalog evidence]\nfile: " << c.file
+            << "\ndigestKind: " << c.digest_kind << "\nmemberSha256: " << c.member_sha256
+            << "\nverification: " << c.verification.overall << '\n';
+        for (const auto& item : c.issues) out << "catalog issue: " << issue(item) << '\n';
+        for (const auto& warning : c.warnings) out << "catalog warning: " << warning << '\n';
+        for (const auto& error : c.errors) out << "catalog error: " << error << '\n';
+        for (const auto& message : c.verification.details) out << "catalog detail: " << message << '\n';
+    }
     return out.str();
 }
 } // namespace pesign

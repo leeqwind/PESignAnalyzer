@@ -15,6 +15,7 @@ void usage() {
               << "  --strict-timestamps         Enforce all Microsoft ESS references; implies --verify.\n"
               << "  --revocation <mode>         none, cache, online; implies --verify.\n"
               << "  -c, --catalog <file>        Catalog fallback.\n"
+              << "  --catalog-evidence <file>   Compare PE/script with catalog separately; implies --verify.\n"
               << "  --catalog-dir <directory>   Search catalogs recursively; repeatable.\n"
               << "  --embedded-only             Disable catalog fallback.\n"
               << "  --offline-roots <file>      Verify with self-signed PEM roots only, without downloads.\n"
@@ -34,7 +35,7 @@ void usage() {
 bool known_option(const std::string& argument) {
     static const char* const flags[] = {"--", "--json", "--batch", "--help", "-h", "/?", "--version",
         "-V", "--verify", "--strict-timestamps", "--embedded-only", "--no-system-roots", "--catalog",
-        "-c", "--catalog-dir", "--ca-file", "--ca-dir", "--crl-file", "--crl-dir", "--revocation-cache",
+        "-c", "--catalog-dir", "--catalog-evidence", "--ca-file", "--ca-dir", "--crl-file", "--crl-dir", "--revocation-cache",
         "--revocation", "--network-timeout", "--offline-roots", "--revoked-certificates"};
     for (const auto* flag : flags) if (argument == flag) return true;
     return argument.compare(0, 10, "--catalog=") == 0;
@@ -98,7 +99,7 @@ int run(int argc, Char** argv) {
         else if (options && argument == "--embedded-only") settings.embedded_only = true;
         else if (options && argument == "--no-system-roots") settings.use_system_roots = false;
         else if (options && (argument == "--catalog" || argument == "-c" ||
-            argument == "--catalog-dir" || argument == "--ca-file" || argument == "--ca-dir" ||
+            argument == "--catalog-dir" || argument == "--catalog-evidence" || argument == "--ca-file" || argument == "--ca-dir" ||
             argument == "--crl-file" || argument == "--crl-dir" || argument == "--revocation-cache" ||
             argument == "--offline-roots" || argument == "--revoked-certificates" ||
             argument == "--revocation" || argument == "--network-timeout")) {
@@ -109,6 +110,7 @@ int run(int argc, Char** argv) {
             const auto utf8_value = value.u8string();
             const std::string value_text(utf8_value.begin(), utf8_value.end());
             if (argument == "--catalog" || argument == "-c") settings.catalog = value;
+            else if (argument == "--catalog-evidence") { settings.catalog_evidence = value; settings.verify = true; }
             else if (argument == "--catalog-dir") settings.catalog_directories.push_back(value);
             else if (argument == "--offline-roots") { settings.offline_roots = value; settings.verify = true; }
             else if (argument == "--revoked-certificates") { settings.revoked_certificates = value; settings.verify = true; }
@@ -146,6 +148,10 @@ int run(int argc, Char** argv) {
     if (paths.empty()) {
         usage();
         return 2;
+    }
+    if (!settings.catalog_evidence.empty() &&
+        (settings.embedded_only || !settings.catalog.empty() || !settings.catalog_directories.empty())) {
+        std::cerr << "Error: --catalog-evidence conflicts with --embedded-only and catalog fallback.\n"; return 2;
     }
     if (settings.embedded_only && (!settings.catalog.empty() || !settings.catalog_directories.empty())) {
         std::cerr << "Error: --embedded-only conflicts with catalog options.\n"; return 2;

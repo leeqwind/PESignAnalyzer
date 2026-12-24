@@ -1,4 +1,5 @@
 #include "verification_internal.h"
+#include "formats.h"
 #include "shared/catalog_index.h"
 
 #include <openssl/asn1.h>
@@ -70,7 +71,8 @@ std::vector<std::vector<std::uint8_t>> candidate_digests(const std::vector<std::
     for (const auto& oid : algorithms) digests.push_back(context.digests.at(oid));
     return digests;
 }
-bool visit_members(View encoded, const pesign_catalog::VisitMember& visit);
+bool visit_members(View encoded, const pesign_catalog::VisitMember& visit,
+                   View target = {}, bool flat = false);
 
 bool read_members(const std::vector<std::uint8_t>& catalog, const pesign_catalog::VisitMember& visit) {
     if (catalog.empty()) return false;
@@ -166,11 +168,8 @@ bool absent_or_null(View algorithm, std::size_t pos) {
                                      !parameters.body.size && pos == algorithm.size);
 }
 
-// A Microsoft v1 PE member can use a NUL-terminated UTF-16LE SHA-1 tag.
-// Require the same entry's unique SpcIndirectDataContent to bind the tag
-// to a PE digest. Never search the catalog for arbitrary hash bytes.
-View legacy_pe_member(View tag, View attributes) {
-    if (tag.size != 82 || tag.data[80] || tag.data[81]) return {};
+// Require a unique SpcIndirectDataContent in the same CTL entry as the tag.
+View indirect_member(View attributes, bool flat, bool sha256) {
     std::size_t pos = 0, count = 0;
     View digest;
     while (pos < attributes.size) {
@@ -185,15 +184,23 @@ View legacy_pe_member(View tag, View attributes) {
         if (digest.data || !next(values.body, offset, indirect) || offset != values.body.size ||
             indirect.tag != 0x30 || !pair_fields(indirect.body, subject, info) ||
             subject.tag != 0x30 || !pair_fields(subject.body, image_type, image) ||
-            oid(image_type) != "1.3.6.1.4.1.311.2.1.15" || image.tag != 0x30 ||
+            oid(image_type) != (flat ? "1.3.6.1.4.1.311.2.1.25" : "1.3.6.1.4.1.311.2.1.15") ||
+            image.tag != (flat ? 0xa2u : 0x30u) ||
             info.tag != 0x30 || !pair_fields(info.body, algorithm, hash) ||
-            algorithm.tag != 0x30 || hash.tag != 4 || hash.body.size != 20) return {};
-        Element sha1;
+            algorithm.tag != 0x30 || hash.tag != 4 || hash.body.size != (sha256 ? 32u : 20u)) return {};
+        Element hash_oid;
         offset = 0;
-        if (!next(algorithm.body, offset, sha1) || oid(sha1) != "1.3.14.3.2.26" ||
+        if (!next(algorithm.body, offset, hash_oid) || oid(hash_oid) != (sha256 ? sha256_oid : "1.3.14.3.2.26") ||
             !absent_or_null(algorithm.body, offset)) return {};
         digest = hash.body;
     }
+    return digest;
+}
+
+// A Microsoft v1 PE member can use a NUL-terminated UTF-16LE SHA-1 tag.
+View legacy_pe_member(View tag, View attributes) {
+    if (tag.size != 82 || tag.data[80] || tag.data[81]) return {};
+    const auto digest = indirect_member(attributes, false, false);
     if (!digest.data) return {};
     constexpr char hex[] = "0123456789ABCDEF";
     for (std::size_t i = 0; i < 40; ++i) {
@@ -205,7 +212,7 @@ View legacy_pe_member(View tag, View attributes) {
     return digest;
 }
 
-bool visit_members(View encoded, const pesign_catalog::VisitMember& visit) {
+bool visit_members(View encoded, const pesign_catalog::VisitMember& visit, View target, bool flat) {
     if (!encoded.data || !encoded.size) return false;
     Element root, field;
     std::size_t cursor = 0;
@@ -234,6 +241,8 @@ bool visit_members(View encoded, const pesign_catalog::VisitMember& visit) {
     std::size_t algorithm_cursor = 0;
     if (!next(field.body, algorithm_cursor, algorithm_oid)) return false;
     const auto algorithm = oid(algorithm_oid);
+    if (target.data && (!microsoft_list || algorithm != "1.3.6.1.4.1.311.12.1.3" ||
+                        !absent_or_null(field.body, algorithm_cursor))) return false;
     const bool legacy_tags = microsoft_list && algorithm == "1.3.6.1.4.1.311.12.1.2" &&
                              absent_or_null(field.body, algorithm_cursor);
     // Microsoft catalogs use catalog-list-member algorithms, rather than a
@@ -260,6 +269,13 @@ bool visit_members(View encoded, const pesign_catalog::VisitMember& visit) {
             (!next(entry.body, entry_cursor, attributes) || attributes.tag != 0x31 ||
              entry_cursor != entry.body.size)) return false;
         const auto size = identifier.body.size;
+        if (target.data) {
+            if (size != target.size || !std::equal(target.data, target.data + size, identifier.body.data)) continue;
+            const auto hash = indirect_member(attributes.body, flat, true);
+            if (!hash.data || hash.size != size || !std::equal(target.data, target.data + size, hash.data)) return false;
+            visit(hash.data, size);
+            continue;
+        }
         if (size == 82 && legacy_tags) {
             const auto hash = legacy_pe_member(identifier.body, attributes.body);
             if (hash.data) visit(hash.data, hash.size);
@@ -303,6 +319,14 @@ bool catalog_content_valid(const std::uint8_t* data, std::size_t size) {
     return visit_members({data, size}, [](const std::uint8_t*, std::size_t) {});
 }
 
+bool catalog_member_bound(const std::uint8_t* data, std::size_t size,
+                          const std::vector<std::uint8_t>& digest, bool flat) {
+    if (digest.size() != 32) return false;
+    std::size_t matches = 0;
+    return visit_members({data, size}, [&](const std::uint8_t*, std::size_t) { ++matches; },
+                         {digest.data(), digest.size()}, flat) && matches == 1;
+}
+
 bool catalog_content_contains(const std::uint8_t* data, std::size_t size,
                               const std::vector<std::uint8_t>& digest) {
     bool found = false;
@@ -312,9 +336,51 @@ bool catalog_content_contains(const std::uint8_t* data, std::size_t size,
     return valid && found;
 }
 
+namespace {
+CatalogEvidence compare_catalog(const std::vector<std::uint8_t>& bytes, AnalysisContext& options) {
+    CatalogEvidence evidence;
+    evidence.file = utf8(options.catalog_evidence);
+    Analysis catalog;
+    catalog.subject = "catalog";
+    try {
+        if (options.subject == "pe" && !options.allow_overlap) {
+            evidence.digest_kind = "authenticode";
+            options.catalog_member_sha256 = options.digest(bytes, sha256_oid);
+        } else if (options.subject == "script") {
+            // Flat catalog members cover the entire file, including the embedded signature block.
+            evidence.digest_kind = "flat";
+            options.catalog_member_sha256 = formats::hash(EVP_sha256(), bytes);
+        } else {
+            throw ParseError("Catalog comparison requires a non-overlapping PE image or a script");
+        }
+        evidence.member_sha256 = hex_bytes(options.catalog_member_sha256);
+        const auto payload = read_file(options.catalog_evidence, max_catalog_bytes);
+        if (!catalog_within_limits(payload)) throw ParseError("Catalog exceeds signature limits");
+        parse_pkcs7(payload.data(), payload.size(), 0, catalog, &options);
+        if (!catalog.signatures.empty())
+            verify_pkcs7(payload.data(), payload.size(), 0, bytes, options, catalog, true);
+    } catch (const ParseError& error) {
+        catalog.errors.push_back(error.what());
+    }
+    summarize(catalog, true);
+    evidence.verification = std::move(catalog.verification);
+    evidence.signatures = std::move(catalog.signatures);
+    evidence.issues = std::move(catalog.issues);
+    evidence.warnings = std::move(catalog.warnings);
+    evidence.errors = std::move(catalog.errors);
+    return evidence;
+}
+} // namespace
+
 Analysis analyze_with_options(const std::vector<std::uint8_t>& bytes,
     const std::filesystem::path& file, const Options& settings) {
     AnalysisContext options(settings);
+    if (!options.catalog_evidence.empty()) {
+        if (options.embedded_only || !options.catalog.empty() || !options.catalog_directories.empty())
+            throw ParseError("catalog_evidence conflicts with embedded_only and catalog fallback");
+        options.embedded_only = true;
+        options.verify = true;
+    }
     if (options.embedded_only && (!options.catalog.empty() || !options.catalog_directories.empty()))
         throw ParseError("embedded_only conflicts with catalog options");
     if (options.network_timeout_seconds == 0 || options.network_timeout_seconds > 300)
@@ -322,9 +388,13 @@ Analysis analyze_with_options(const std::vector<std::uint8_t>& bytes,
     configure_trust(options);
     Analysis result;
     const bool verify = options.verify || options.strict_timestamps || options.revocation != RevocationMode::none;
+    const auto finish = [&] {
+        summarize(result, verify);
+        if (!options.catalog_evidence.empty()) result.catalog_evidence = compare_catalog(bytes, options);
+    };
     if (analyze_subject(bytes, file.empty() ? options.filename_hint : utf8(file), options, result, verify, true)) {
         result.file = utf8(file);
-        summarize(result, verify);
+        finish();
         return result;
     }
     result = parse_pe_metadata(bytes, &options);
@@ -368,7 +438,7 @@ Analysis analyze_with_options(const std::vector<std::uint8_t>& bytes,
             }
         }
     }
-    summarize(result, verify);
+    finish();
     return result;
 }
 } // namespace pesign::detail

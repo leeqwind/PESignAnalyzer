@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <ctime>
 #include <filesystem>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -64,6 +65,7 @@ struct Options {
     std::filesystem::path offline_roots; // Exclusive strict PEM root bundle, implies verification.
     std::filesystem::path revoked_certificates; // Local signer SHA-1/SHA-256 list.
     std::string filename_hint; // Extension hint for analyze_bytes (e.g. "sample.msi").
+    std::filesystem::path catalog_evidence; // Compare independently with a signed SHA-256 catalog member.
 };
 
 struct Verification {
@@ -149,6 +151,18 @@ struct Issue {
     std::uint64_t overlap_end = 0;
 };
 
+// Supplemental evidence never supplies trust, a timestamp or a signer to the input.
+struct CatalogEvidence {
+    std::string file;
+    std::string digest_kind;
+    std::string member_sha256;
+    Verification verification;
+    std::vector<Signature> signatures;
+    std::vector<Issue> issues;
+    std::vector<std::string> warnings;
+    std::vector<std::string> errors;
+};
+
 struct Analysis {
     std::string file;
     std::string pe_format;
@@ -168,6 +182,7 @@ struct Analysis {
     std::string trust = "not_checked";
     std::string authentihash_sha256; // Strict PE layout only, including unsigned images.
     std::vector<Issue> issues;
+    std::optional<CatalogEvidence> catalog_evidence;
 };
 
 // Metadata fields are declarations; verification verdicts are separate and

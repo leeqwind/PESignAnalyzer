@@ -144,6 +144,7 @@ OpenSSL 子项目版本。仓库 tag 与 OpenSSL 子项目版本独立，例如 
 
 # 显式 Catalog 或指定目录查找
 .build/openssl-linux/PESignAnalyzerOpenSSL --verify --catalog package.cat sample.exe
+.build/openssl-linux/PESignAnalyzerOpenSSL --json --catalog-evidence package.cat sample.vbs
 .build/openssl-linux/PESignAnalyzerOpenSSL --verify --catalog-dir catalogs sample.exe
 
 # 在线检查，然后使用同一缓存离线检查
@@ -163,11 +164,26 @@ OpenSSL 子项目版本。仓库 tag 与 OpenSSL 子项目版本独立，例如 
 Catalog 是没有嵌入式签名时的回退。Windows 默认扫描已安装的 CatRoot；
 Linux/macOS 需提供 Catalog 或目录，可直接验证从 Windows 复制的文件和 Catalog。
 Catalog 的内容类型 1.3.6.1.4.1.311.10.1 表示 CTL，属于正常格式；
-其成员摘要不在 SpcIndirectDataContent 中，文本输出不显示 imageDigestAlgorithm 和 embeddedDigest。
+顶层内容是成员列表，单个条目可包含 SpcIndirectDataContent。文本输出不显示目录的 imageDigestAlgorithm 和 embeddedDigest。
 JSON 的 digestAlgorithm 和 embeddedDigest 元数据仍为空，验证结果由 verification.contentDigest 表示。
 对 Microsoft v1 Catalog 的旧式成员标识，要求以 NUL 结尾的 UTF-16LE 十六进制标签、
 同一条目中唯一的 PE SpcIndirectDataContent 的 SHA-1 值，以及文件的 Authenticode
 摘要三者一致。手动指定和自动发现使用相同的成员检查。成员匹配后仍验证 Catalog 签名。
+
+需要同时调查文件与系统目录签名时，使用 `--catalog-evidence <file>` 或 C++ 的
+`Options::catalog_evidence`。此选项隐含验证，关闭自动回退，与 `--catalog`、
+`--catalog-dir`、`--embedded-only` 互斥。主结果和退出码仅反映文件自身。
+附加结果在 JSON 的 `catalogEvidence` 中，调用方需单独读取其 `verification`。
+即使目录有效，文件的内嵌签名也可能失败。目录缺失或无效也不改变主结果。
+
+对照模式限定 Microsoft v2 Catalog 中的 SHA-256 条目。PE 使用无重叠布局的
+Authenticode 摘要，脚本使用包括 BOM 和签名块在内的完整文件字节。要求唯一的成员标识、
+同一条目的唯一间接摘要以及文件计算值一致，并核对摘要算法和对象类型。
+目录签名、时间戳、证书链和吊销检查沿用本次验证选项。
+
+带有 MD5 内容摘要的旧脚本仅重算摘要供诊断。摘要不符时记录 `image_digest_mismatch`，
+相符时 `contentDigest` 为 `unsupported`，两者均验证失败。无法重算时不推断摘要不符。
+WSH 的内嵌摘要使用去掉签名块的 UTF-16LE 内容和签名起始位置，区别于上述目录摘要。
 
 Windows 上默认显示系统文件的签名者完整链及根证书；加上 --verify 执行验证：
 
@@ -394,6 +410,14 @@ is malformed and the file fails verification even when another record passes.
 Enhanced MSI content includes the verified metadata hash stream in sorted order.
 Legacy Microsoft v1 catalog tags must match both the PE indirect digest in the
 same entry and the computed file digest.
+For an independent comparison, `--catalog-evidence file.cat` implies verification
+and disables fallback. Only the direct file result determines the exit code.
+Read `catalogEvidence.verification` separately. The comparison requires a unique
+Microsoft v2 SHA-256 identifier and matching typed indirect data in the same entry.
+It covers the PE Authenticode digest or the entire script file, including the
+signature block, and applies the same trust, timestamp and revocation settings.
+Embedded script MD5 digests are recomputed for diagnosis only. A measured
+mismatch is invalid and even a match remains unsupported.
 It supports embedded/catalog signatures, multiple/nested signers, image integrity,
 cryptographic signatures, RFC 3161/PKCS#9 timestamps, certificate chains, and
 cached/online CRL/OCSP. Native APIs supply Windows/macOS trust settings; OpenSSL
