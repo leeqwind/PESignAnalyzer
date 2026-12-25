@@ -71,18 +71,21 @@ std::vector<std::vector<std::uint8_t>> candidate_digests(const std::vector<std::
     for (const auto& oid : algorithms) digests.push_back(context.digests.at(oid));
     return digests;
 }
-// Borrow the signed bytes on either side of a single recognized Hint.
-// These views are only used to explain duplicate entries, never for trust.
-struct HintLayout {
-    View before, after;
+// Borrow the original DER only to explain duplicate PE members. Neither a
+// file name nor a path hint is a key for selecting a trusted member.
+enum class MemberName { unknown, hint, file, os_attr };
+struct PeMemberLayout {
+    View image, before, after;
+    MemberName name = MemberName::unknown;
 };
 struct MemberProbe {
     const AnalysisContext& options;
     CatalogMembership result;
     View first;
-    HintLayout first_hint;
+    PeMemberLayout first_layout;
     bool identical = true;
-    bool hint_only = true;
+    bool same_image = true;
+    bool name_only = true;
 };
 bool visit_members(View encoded, const pesign_catalog::VisitMember& visit, MemberProbe* probe = nullptr);
 
@@ -204,33 +207,40 @@ bool same_bytes(View a, View b) {
 
 // Recognize only the observed CAT_NAMEVALUE encoding. Do not interpret
 // paths, normalize strings or compare them with the file being verified.
-bool path_hint(View values) {
-    static constexpr std::uint8_t name[] = {0,'H',0,'i',0,'n',0,'t'};
+MemberName member_name(View values) {
+    static constexpr std::uint8_t hint[] = {0,'H',0,'i',0,'n',0,'t'};
+    static constexpr std::uint8_t file[] = {0,'F',0,'i',0,'l',0,'e'};
+    static constexpr std::uint8_t os_attr[] = {0,'O',0,'S',0,'A',0,'t',0,'t',0,'r'};
     static constexpr std::uint8_t flags[] = {0x10,0x01,0x00,0x01};
     Element sequence, key, type, value;
     std::size_t pos = 0, offset = 0;
     if (!next(values, pos, sequence) || pos != values.size || sequence.tag != 0x30 ||
-        !next(sequence.body, offset, key) || key.tag != 0x1e || !same_bytes(key.body, {name, sizeof(name)}) ||
+        !next(sequence.body, offset, key) || key.tag != 0x1e ||
         !next(sequence.body, offset, type) || type.tag != 2 || !same_bytes(type.body, {flags, sizeof(flags)}) ||
-        !next(sequence.body, offset, value) || value.tag != 4 || offset != sequence.body.size) return false;
+        !next(sequence.body, offset, value) || value.tag != 4 || offset != sequence.body.size) return MemberName::unknown;
     const auto s = value.body;
-    if (s.size < 4 || s.size % 2 || s.data[s.size - 1] || s.data[s.size - 2]) return false;
+    if (s.size < 4 || s.size % 2 || s.data[s.size - 1] || s.data[s.size - 2]) return MemberName::unknown;
     bool high = false;
     for (std::size_t i = 0; i < s.size - 2; i += 2) {
         const int unit = s.data[i] | (s.data[i + 1] << 8);
-        if (!unit || high != (unit >= 0xdc00 && unit <= 0xdfff)) return false;
+        if (!unit || high != (unit >= 0xdc00 && unit <= 0xdfff)) return MemberName::unknown;
         high = unit >= 0xd800 && unit <= 0xdbff;
     }
-    return !high;
+    if (high) return MemberName::unknown;
+    if (same_bytes(key.body, {hint, sizeof(hint)})) return MemberName::hint;
+    if (same_bytes(key.body, {file, sizeof(file)})) return MemberName::file;
+    if (same_bytes(key.body, {os_attr, sizeof(os_attr)})) return MemberName::os_attr;
+    return MemberName::unknown;
 }
 
 // Require a unique SpcIndirectDataContent in the same CTL entry as the tag.
-View indirect_member(View attributes, CatalogMemberKind kind, bool sha256, HintLayout* hint = nullptr) {
+View indirect_member(View attributes, CatalogMemberKind kind, bool sha256, PeMemberLayout* layout = nullptr) {
     const auto subject_oid = kind == CatalogMemberKind::pe ? "1.3.6.1.4.1.311.2.1.15" :
                              kind == CatalogMemberKind::cab ? "1.3.6.1.4.1.311.2.1.28" : "1.3.6.1.4.1.311.2.1.25";
     const unsigned subject_tag = kind == CatalogMemberKind::pe ? 0x30 : kind == CatalogMemberKind::cab ? 0xa1 : 0xa2;
     std::size_t pos = 0, count = 0;
     View digest;
+    bool os_attr = false, ambiguous = false;
     while (pos < attributes.size) {
         const auto start = pos;
         Element attr, type, values;
@@ -238,12 +248,17 @@ View indirect_member(View attributes, CatalogMemberKind kind, bool sha256, HintL
             !pair_fields(attr.body, type, values) || values.tag != 0x31) return {};
         const auto id = oid(type);
         if (id.empty()) return {};
-        if (hint && id == "1.3.6.1.4.1.311.12.2.1") {
-            if (hint->before.data || !path_hint(values.body)) {
-                *hint = {};
-                hint = nullptr; // More than one name/value or an unknown encoding.
+        if (layout && !ambiguous && id == "1.3.6.1.4.1.311.12.2.1") {
+            const auto name = member_name(values.body);
+            if (name == MemberName::os_attr && !os_attr) {
+                // Keep OSAttr in the byte comparison. Only File may accompany it.
+                os_attr = true;
+            } else if (layout->before.data || (name != MemberName::hint && name != MemberName::file)) {
+                ambiguous = true;
             } else {
-                *hint = {{attributes.data, start}, {attributes.data + pos, attributes.size - pos}};
+                layout->name = name;
+                layout->before = {attributes.data, start};
+                layout->after = {attributes.data + pos, attributes.size - pos};
             }
         }
         if (id != "1.3.6.1.4.1.311.2.1.4") continue;
@@ -265,8 +280,11 @@ View indirect_member(View attributes, CatalogMemberKind kind, bool sha256, HintL
         offset = 0;
         if (!next(algorithm.body, offset, hash_oid) || oid(hash_oid) != (sha256 ? sha256_oid : "1.3.14.3.2.26") ||
             !absent_or_null(algorithm.body, offset)) return {};
+        if (layout) layout->image = image.encoded;
         digest = hash.body;
     }
+    if (layout && (ambiguous || (os_attr && layout->name != MemberName::file)))
+        layout->name = MemberName::unknown;
     return digest;
 }
 
@@ -293,17 +311,19 @@ void probe_member(MemberProbe& probe, View encoded, View tag, View attributes, b
     // Count identifiers even when their own attributes disagree. Never pair
     // one entry's identifier with another entry's indirect data.
     auto& result = probe.result;
-    HintLayout hint;
+    PeMemberLayout layout;
     const auto kind = probe.options.catalog_member_kind;
     const auto hash = indirect_member(attributes, kind, !legacy,
-        !legacy && kind == CatalogMemberKind::pe ? &hint : nullptr);
+        !legacy && kind == CatalogMemberKind::pe ? &layout : nullptr);
     if (++result.identifiers == 1) {
         probe.first = encoded;
-        probe.first_hint = hint;
+        probe.first_layout = layout;
     } else {
         probe.identical = probe.identical && same_bytes(encoded, probe.first);
-        probe.hint_only = probe.hint_only && hint.before.data && probe.first_hint.before.data &&
-            same_bytes(hint.before, probe.first_hint.before) && same_bytes(hint.after, probe.first_hint.after);
+        const auto& first = probe.first_layout;
+        probe.same_image = probe.same_image && same_bytes(layout.image, first.image);
+        probe.name_only = probe.name_only && layout.name != MemberName::unknown && layout.name == first.name &&
+            same_bytes(layout.before, first.before) && same_bytes(layout.after, first.after);
     }
     if (hash.size == target.size() && std::equal(target.begin(), target.end(), hash.data))
         ++result.matching_indirect_data;
@@ -425,12 +445,14 @@ CatalogMembership catalog_membership(const std::uint8_t* data, std::size_t size,
     else if (result.algorithm.empty()) result.status = "unsupported_profile";
     else if (!result.identifiers) result.status = "missing";
     else if (result.identifiers > 1) {
+        result.status = "duplicate_conflicting";
         if (probe.identical) result.status = "duplicate_identical";
-        else if (probe.hint_only && result.matching_indirect_data == result.identifiers)
-            result.status = "duplicate_hint_only";
-        else result.status = "duplicate_conflicting";
-    }
-    else if (!result.matching_indirect_data) result.status = "indirect_mismatch";
+        else if (result.matching_indirect_data == result.identifiers) {
+            if (!probe.same_image) result.status = "duplicate_pe_metadata";
+            else if (probe.name_only)
+                result.status = probe.first_layout.name == MemberName::file ? "duplicate_file_only" : "duplicate_hint_only";
+        }
+    } else if (!result.matching_indirect_data) result.status = "indirect_mismatch";
     else result.status = result.algorithm == "SHA-256" ? "verified" : "legacy_sha1_only";
     return result;
 }
@@ -484,11 +506,12 @@ void require_membership(Analysis& catalog) {
         if (member.status == "legacy_sha1_only") {
             issue.status = "unsupported";
             issue.reason = "Legacy v1 PE SHA-1 member matches (diagnostic only, SHA-256 binding required)";
-        } else if (member.status == "duplicate_identical" || member.status == "duplicate_hint_only" ||
-                   member.status == "duplicate_conflicting") {
+        } else if (member.status.compare(0, 10, "duplicate_") == 0) {
             issue.status = "error";
             const auto description = member.status == "duplicate_identical" ? " (identical DER)" :
                 member.status == "duplicate_hint_only" ? " (only signed Hint paths differ, unique identifier required)" :
+                member.status == "duplicate_file_only" ? " (only signed File names differ, unique identifier required)" :
+                member.status == "duplicate_pe_metadata" ? " (matching digests but different SpcPeImageData)" :
                 " (different DER)";
             issue.reason = "Duplicate " + member.algorithm + " catalog member entries: " +
                 std::to_string(member.identifiers) + description;

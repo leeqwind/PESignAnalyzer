@@ -214,7 +214,11 @@ CAT 使用完整文件字节，包括签名本身。要求唯一的成员标识�
   只有 `status=verified` 满足成员要求，单凭该状态无法证明目录可信。
 - `legacy_sha1_only` 表示仅匹配旧式 SHA-1。所有重复标识都验证失败。`duplicate_identical`
   表示完整 DER 相同。`duplicate_hint_only` 表示每条记录都绑定相同的 PE SHA-256，
-  只有单个已识别的 `Hint` 路径值及相应长度编码不同。路径不参与匹配或消歧。
+  只有单个已识别的 `Hint` 路径值及相应长度编码不同。`duplicate_file_only` 表示差异仅在
+  单个 `File` 文件名及相应长度编码，允许存在一个逐字节相同的 `OSAttr`。两种诊断均要求其他
+  属性及其顺序完全相同。路径、文件名和枚举顺序不参与消歧。
+  `duplicate_pe_metadata` 表示每条记录的 PE SHA-256 都匹配，但 `SpcPeImageData` 的原始
+  DER 不同，其他属性也可能有差异。该状态只比较编码，不表示已验证其中的页哈希。
   其余 DER 差异归入 `duplicate_conflicting`。`indirect_mismatch` 表示标识命中但同条目缺少唯一、
   匹配的间接数据。无命中、类型不支持、列表损坏分别为 `missing`、`unsupported_profile`、
   `malformed_ctl`。未能解析签名时可能没有成员信息。
@@ -508,8 +512,13 @@ entry. Only `verified` satisfies membership. `legacy_sha1_only`, `missing`,
 All duplicate identifiers fail. `duplicate_identical` means identical DER.
 `duplicate_hint_only` requires matching typed PE SHA-256 data in every entry
 with differences confined to a single recognized signed `Hint` path and the
-associated lengths. Paths never select members. Other DER differences are
-reported as `duplicate_conflicting`.
+associated lengths. `duplicate_file_only` applies the same check to a single
+`File` name, allowing one byte-identical `OSAttr`. All other attributes must
+match in order and encoding. Neither names nor enumeration order select a member.
+`duplicate_pe_metadata` means all typed PE SHA-256 digests match but the
+`SpcPeImageData` encodings differ, possibly alongside other changes. This
+comparison does not verify page hashes. Remaining DER differences are reported
+as `duplicate_conflicting`.
 Strict timestamp diagnostics include the original times for validity failures
 and both digests for a single additional ESS reference that does not match the
 attached timing certificate. The mismatch also shows the original times when

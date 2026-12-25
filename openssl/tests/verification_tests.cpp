@@ -1814,20 +1814,28 @@ int run(int argc, Char** argv) {
                 d.candidates[1].signatures[0].parent_signature = 0;
                 check("unmatched", {});
             }},
-            {"Signed PE Hint differences explain duplicate members without making them unique", [&] {
+            {"Duplicate PE entries distinguish names from image data without granting trust", [&] {
                 auto opts = options(fixtures);
                 opts.catalog_evidence = fixtures.directory / "hints.cat";
                 const auto digest = image_hash(image());
                 const auto attr = tlv(0x30, concat(oid("1.3.6.1.4.1.311.2.1.4"), tlv(0x31, indirect_data(digest))));
-                const auto hint = [](const Bytes& path, char last = 't', unsigned char flag = 1) {
-                    const auto field = tlv(0x30, join({tlv(0x1e, {0,'H',0,'i',0,'n',0,static_cast<unsigned char>(last)}),
-                        tlv(2, {0x10,1,0,flag}), tlv(4, path)}));
+                const auto named = [](const std::string& key, const Bytes& value, unsigned char flag = 1) {
+                    Bytes bmp;
+                    for (const unsigned char unit : key) bmp.insert(bmp.end(), {0, unit});
+                    const auto field = tlv(0x30, join({tlv(0x1e, bmp), tlv(2, {0x10,1,0,flag}), tlv(4, value)}));
                     return tlv(0x30, concat(oid("1.3.6.1.4.1.311.12.2.1"), tlv(0x31, field)));
                 };
+                const auto hint = [&](const Bytes& path) { return named("Hint", path); };
                 const auto a = hint({'a',0,0,0});
                 const auto b = hint({'b',0,'c',0,0,0});
+                const auto file_a = named("File", {'a',0,0,0});
+                const auto file_b = named("File", {'b',0,'c',0,0,0});
+                const auto os = named("OSAttr", {'2',0,':',0,'1',0,'0',0,0,0});
                 const auto entry = [&](const Bytes& metadata) {
                     return microsoft_ctl_entry(digest, concat(attr, metadata));
+                };
+                const auto driver = [&](const Bytes& file) {
+                    return microsoft_ctl_entry(digest, join({os, file, attr}));
                 };
                 const auto check = [&](const Bytes& entries, const std::string& status, std::size_t count = 2) {
                     auto cat = signed_catalog(fixtures, microsoft_ctl_entries(entries, true));
@@ -1838,18 +1846,32 @@ int run(int argc, Char** argv) {
                     require(result.status == "unsigned" && evidence.catalog_verification == "valid" &&
                             evidence.verification.content_digest == "error" && evidence.verification.overall == "invalid" &&
                             member.status == status && member.identifiers == count && member.matching_indirect_data == count &&
-                            evidence.issues.at(0).code == "catalog_member_" + status, "duplicate Hint classification: " + status);
+                            evidence.issues.at(0).code == "catalog_member_" + status &&
+                            pesign::to_json(result).find("catalog_member_" + status) != std::string::npos,
+                            "duplicate PE classification: " + status);
                 };
                 for (bool strict : {false, true}) {
                     opts.strict_timestamps = strict;
                     check(join({entry(a), entry(b)}), "duplicate_hint_only");
                     check(join({entry(b), entry(a), entry(b)}), "duplicate_hint_only", 3);
                     check(join({entry(a), entry(a)}), "duplicate_identical");
+                    check(join({driver(file_a), driver(file_b)}), "duplicate_file_only");
+                    check(join({driver(file_b), driver(file_a), driver(file_b), driver(file_a)}), "duplicate_file_only", 4);
+                    check(join({entry(file_a), entry(file_b)}), "duplicate_file_only");
+                    check(join({driver(file_a), driver(file_a)}), "duplicate_identical");
                 }
                 for (const auto& other : {hint({'b',0}), hint({'b',0,0}), hint({0,0,'b',0,0,0}),
-                         hint({0,0xd8,0,0}), hint({0,0xdc,0,0}), hint({'b',0,0,0}, 'T'),
-                         hint({'b',0,0,0}, 't', 2), concat(a,b), Bytes{}})
+                         hint({0,0xd8,0,0}), hint({0,0xdc,0,0}), named("HinT", {'b',0,0,0}),
+                         named("Hint", {'b',0,0,0}, 2), concat(a,b), Bytes{}, file_a})
                     check(join({entry(a), entry(other)}), "duplicate_conflicting");
+                for (const auto& other : {named("File", {'b',0}), named("File", {'b',0,0,0}, 2),
+                         named("file", {'b',0,0,0}), concat(file_a,file_b), concat(os,file_b), concat(a,file_b)})
+                    check(join({driver(file_a), driver(other)}), "duplicate_conflicting");
+                const auto os2 = named("OSAttr", {'2',0,':',0,'1',0,'1',0,0,0});
+                const auto other_os = microsoft_ctl_entry(digest, join({os2, file_b, attr}));
+                check(join({driver(file_a), driver(file_b), other_os}), "duplicate_conflicting", 3);
+                check(join({driver(concat(a, file_a)), driver(concat(a, file_b))}), "duplicate_conflicting");
+                check(join({driver(concat(os, file_a)), driver(concat(os, file_b))}), "duplicate_conflicting");
                 const auto extra = tlv(0x30, concat(oid("1.2.3.4"), tlv(0x31, tlv(4, {1}))));
                 check(join({entry(a), entry(b), entry(concat(b, extra))}), "duplicate_conflicting", 3);
                 check(join({entry(a), entry(concat(extra, b))}), "duplicate_conflicting");
@@ -1857,7 +1879,10 @@ int run(int argc, Char** argv) {
                 // The SHA-256 digest alone cannot prove that the complete PE subject is identical.
                 const auto changed = indirect_data(digest, NID_sha256, "1.3.6.1.4.1.311.2.1.15", {7, 0x80});
                 const auto alternate = tlv(0x30, concat(oid("1.3.6.1.4.1.311.2.1.4"), tlv(0x31, changed)));
-                check(join({entry(a), microsoft_ctl_entry(digest, concat(alternate, b))}), "duplicate_conflicting");
+                const auto changed_image = microsoft_ctl_entry(digest, concat(alternate, b));
+                check(join({entry(a), changed_image}), "duplicate_pe_metadata");
+                check(join({changed_image, entry(b)}), "duplicate_pe_metadata");
+                check(join({driver(file_a), driver(file_b), changed_image}), "duplicate_pe_metadata", 3);
             }},
             {"Catalog evidence counts conflicting identifiers and checks every signed CTL", [&] {
                 auto opts = options(fixtures);
