@@ -71,13 +71,14 @@ std::vector<std::vector<std::uint8_t>> candidate_digests(const std::vector<std::
     for (const auto& oid : algorithms) digests.push_back(context.digests.at(oid));
     return digests;
 }
-// Borrow the original DER only to explain duplicate PE members. Neither a
+// Borrow the original DER while checking duplicate PE members. Neither a
 // file name nor a path hint is a key for selecting a trusted member.
 enum class MemberName { unknown, hint, file, os_attr };
 struct PeMemberLayout {
     View image, before, after;
     MemberName name = MemberName::unknown;
-    View os_attr, digest_info;
+    View os_attr, digest_info, hint, supplemental_file;
+    bool pe_trusted = false;
     bool member_info = false;
     bool understood = true;
 };
@@ -91,6 +92,7 @@ struct MemberProbe {
     bool same_image = true;
     bool name_only = true;
     bool single_usage = false;
+    View extensions{};
 };
 bool visit_members(View encoded, const pesign_catalog::VisitMember& visit, MemberProbe* probe = nullptr);
 
@@ -232,6 +234,11 @@ View page_table(View image) {
     return table.body;
 }
 
+bool plain_image(View image) {
+    static constexpr std::uint8_t plain[] = {0x30,0x0a,0x03,0x02,0x05,0xa0,0xa0,0x04,0xa2,0x02,0x80,0x00};
+    return same_bytes(image, {plain, sizeof(plain)});
+}
+
 void check_duplicate(MemberProbe& probe, const PeMemberLayout& entry) {
     auto& check = *probe.result.duplicate_check;
     const auto& first = probe.first_layout;
@@ -241,8 +248,7 @@ void check_duplicate(MemberProbe& probe, const PeMemberLayout& entry) {
 
     // The empty file link is a distinct, fully encoded form. A broken
     // page-hash list must never be interpreted as absence of page hashes.
-    static constexpr std::uint8_t plain[] = {0x30,0x0a,0x03,0x02,0x05,0xa0,0xa0,0x04,0xa2,0x02,0x80,0x00};
-    if (same_bytes(entry.image, {plain, sizeof(plain)})) {
+    if (plain_image(entry.image)) {
         ++check.supported_images;
         return;
     }
@@ -261,32 +267,114 @@ void check_duplicate(MemberProbe& probe, const PeMemberLayout& entry) {
     if (same_bytes(table, {expected->data(), expected->size()})) ++check.verified_page_hash_entries;
 }
 
-// Recognize only the observed CAT_NAMEVALUE encoding. Do not interpret
-// paths, normalize strings or compare them with the file being verified.
-MemberName member_name(View values) {
-    static constexpr std::uint8_t hint[] = {0,'H',0,'i',0,'n',0,'t'};
-    static constexpr std::uint8_t file[] = {0,'F',0,'i',0,'l',0,'e'};
-    static constexpr std::uint8_t os_attr[] = {0,'O',0,'S',0,'A',0,'t',0,'t',0,'r'};
+// CAT_NAMEVALUE has a BMPString key and a terminated UTF-16LE value here.
+// Distinguish the exact flag encodings. Never mask off unknown action bits.
+struct NameValue {
+    View key, value;
+    bool authenticated = false;
+
+    template<std::size_t N>
+    bool named(const char (&name)[N]) const {
+        if (key.size != 2 * (N - 1)) return false;
+        for (std::size_t i = 0; i < N - 1; ++i)
+            if (key.data[2*i] || key.data[2*i+1] != name[i]) return false;
+        return true;
+    }
+};
+
+NameValue name_value(View values) {
     static constexpr std::uint8_t flags[] = {0x10,0x01,0x00,0x01};
+    static constexpr std::uint8_t text_flags[] = {0x01,0x00,0x01};
     Element sequence, key, type, value;
     std::size_t pos = 0, offset = 0;
     if (!next(values, pos, sequence) || pos != values.size || sequence.tag != 0x30 ||
         !next(sequence.body, offset, key) || key.tag != 0x1e ||
-        !next(sequence.body, offset, type) || type.tag != 2 || !same_bytes(type.body, {flags, sizeof(flags)}) ||
-        !next(sequence.body, offset, value) || value.tag != 4 || offset != sequence.body.size) return MemberName::unknown;
+        !next(sequence.body, offset, type) || type.tag != 2 ||
+        !next(sequence.body, offset, value) || value.tag != 4 || offset != sequence.body.size) return {};
+    const bool authenticated = same_bytes(type.body, {flags, sizeof(flags)});
+    if (!authenticated && !same_bytes(type.body, {text_flags, sizeof(text_flags)})) return {};
     const auto s = value.body;
-    if (s.size < 4 || s.size % 2 || s.data[s.size - 1] || s.data[s.size - 2]) return MemberName::unknown;
+    if (s.size < 4 || s.size % 2 || s.data[s.size - 1] || s.data[s.size - 2]) return {};
     bool high = false;
     for (std::size_t i = 0; i < s.size - 2; i += 2) {
         const int unit = s.data[i] | (s.data[i + 1] << 8);
-        if (!unit || high != (unit >= 0xdc00 && unit <= 0xdfff)) return MemberName::unknown;
+        if (!unit || high != (unit >= 0xdc00 && unit <= 0xdfff)) return {};
         high = unit >= 0xd800 && unit <= 0xdbff;
     }
-    if (high) return MemberName::unknown;
-    if (same_bytes(key.body, {hint, sizeof(hint)})) return MemberName::hint;
-    if (same_bytes(key.body, {file, sizeof(file)})) return MemberName::file;
-    if (same_bytes(key.body, {os_attr, sizeof(os_attr)})) return MemberName::os_attr;
+    if (high) return {};
+    return {key.body, s, authenticated};
+}
+
+MemberName member_name(const NameValue& attr) {
+    if (!attr.authenticated) return MemberName::unknown;
+    if (attr.named("Hint")) return MemberName::hint;
+    if (attr.named("File")) return MemberName::file;
+    if (attr.named("OSAttr")) return MemberName::os_attr;
     return MemberName::unknown;
+}
+
+// The catalog-level marker must be in this CTL's own extensions. A member
+// cannot borrow a marker from another signer, a nested CTL or the host.
+bool pe_trust_extensions(View extensions) {
+    static constexpr std::uint8_t trusted[] = {'T',0,'R',0,'U',0,'S',0,'T',0,'E',0,'D',0,0,0};
+    Element list, extension, type, bytes;
+    std::size_t pos = 0;
+    if (!next(extensions, pos, list) || list.tag != 0x30 || pos != extensions.size) return false;
+    bool pe = false, package = false, os = false;
+    pos = 0;
+    while (pos < list.body.size) {
+        if (!next(list.body, pos, extension) || extension.tag != 0x30 ||
+            !pair_fields(extension.body, type, bytes) || oid(type) != "1.3.6.1.4.1.311.12.2.1" ||
+            bytes.tag != 4) return false;
+        const auto attr = name_value(bytes.body);
+        if (attr.authenticated) return false;
+        if (!pe && attr.named("PE") && same_bytes(attr.value, {trusted, sizeof(trusted)})) pe = true;
+        else if (!package && attr.named("PackageName")) package = true;
+        else if (!os && attr.named("OSAttr")) os = true;
+        else return false;
+    }
+    return pe;
+}
+
+// Match signed labels only within the CTL. No filesystem lookup, case
+// folding, path normalization or comparison with the caller's filename.
+bool component_hint(View hint, View file) {
+    if (hint.size <= file.size + 2) return false;
+    const auto separator = hint.size - file.size - 2;
+    if (hint.data[separator] != '\\' || hint.data[separator + 1] ||
+        !same_bytes({hint.data + separator + 2, file.size}, file)) return false;
+    for (std::size_t i = 0; i < hint.size - 2; i += 2) {
+        if (i == separator) continue;
+        const auto c = hint.data[i];
+        if (hint.data[i+1] || !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.')) return false;
+        if (c == '.' && (i == 0 || i + 2 == separator || i == separator + 2 || i + 4 == hint.size))
+            return false;
+    }
+    return true;
+}
+
+// Recognize exactly one ordinary binding and one page-bound supplementary
+// record. PETrusted is a Protected Environment annotation, never a source
+// of Authenticode trust. All ordinary digest and page checks still apply.
+void check_pe_trust_pair(MemberProbe& probe, const PeMemberLayout& current) {
+    const auto& first = probe.first_layout;
+    auto& check = *probe.result.duplicate_check;
+    if (!first.pe_trusted && !current.pe_trusted && !first.supplemental_file.data &&
+        !current.supplemental_file.data && check.pe_trust_profile.empty()) return;
+    const auto& extra = first.pe_trusted ? first : current;
+    const auto& ordinary = first.pe_trusted ? current : first;
+    const auto file = extra.supplemental_file;
+    if (probe.result.identifiers == 2 && check.consistent_metadata && extra.pe_trusted && file.data &&
+        !ordinary.pe_trusted && !ordinary.supplemental_file.data && plain_image(ordinary.image) &&
+        check.page_hash_entries == 1 && !same_bytes(extra.hint, ordinary.hint) &&
+        component_hint(extra.hint, file) && component_hint(ordinary.hint, file) &&
+        pe_trust_extensions(probe.extensions)) {
+        check.pe_trust_profile = "metadata_only";
+    } else {
+        check.pe_trust_profile = "unsupported";
+        check.consistent_metadata = false;
+    }
 }
 
 // Require a unique SpcIndirectDataContent in the same CTL entry as the tag.
@@ -312,8 +400,15 @@ View indirect_member(View attributes, CatalogMemberKind kind, bool sha256, PeMem
             previous = attr.encoded;
         }
         if (layout && !ambiguous && id == "1.3.6.1.4.1.311.12.2.1") {
-            const auto name = member_name(values.body);
-            if (name == MemberName::os_attr && !os_attr) {
+            const auto field = name_value(values.body);
+            const auto name = member_name(field);
+            static constexpr std::uint8_t one[] = {'1',0,0,0};
+            if (field.named("PETrusted") && field.authenticated && !layout->pe_trusted &&
+                same_bytes(field.value, {one, sizeof(one)})) {
+                layout->pe_trusted = true;
+            } else if (field.named("File") && !field.authenticated && !layout->supplemental_file.data) {
+                layout->supplemental_file = field.value;
+            } else if (name == MemberName::os_attr && !os_attr) {
                 // Keep OSAttr in the byte comparison. Only File may accompany it.
                 os_attr = true;
                 layout->os_attr = attr.encoded;
@@ -321,6 +416,7 @@ View indirect_member(View attributes, CatalogMemberKind kind, bool sha256, PeMem
                 ambiguous = true;
             } else {
                 layout->name = name;
+                if (name == MemberName::hint) layout->hint = field.value;
                 layout->before = {attributes.data, start};
                 layout->after = {attributes.data + pos, attributes.size - pos};
             }
@@ -409,6 +505,7 @@ void probe_member(MemberProbe& probe, View encoded, View tag, View attributes, b
                 check_duplicate(probe, first);
             }
             check_duplicate(probe, layout);
+            check_pe_trust_pair(probe, layout);
         }
     }
     if (hash.size == target.size() && std::equal(target.begin(), target.end(), hash.data))
@@ -465,6 +562,7 @@ bool visit_members(View encoded, const pesign_catalog::VisitMember& visit, Membe
     if (cursor < root.body.size) {
         Element extensions;
         if (!next(root.body, cursor, extensions) || extensions.tag != 0xa0 || cursor != root.body.size) return false;
+        if (probe) probe->extensions = extensions.body;
     }
     std::size_t entries_cursor = 0, entries = 0;
     while (entries_cursor < field.body.size) {
@@ -617,6 +715,8 @@ void require_membership(Analysis& catalog) {
                     issue.reason += ". Missing, ambiguous or mismatched indirect data";
                 if (!check.consistent_metadata)
                     issue.reason += ". Unsupported or inconsistent signed member attributes";
+                if (check.pe_trust_profile == "unsupported")
+                    issue.reason += ". Incomplete or inconsistent PETrusted, File, Hint or catalog PE profile";
                 if (check.supported_images != member.identifiers)
                     issue.reason += ". Unsupported or malformed SpcPeImageData";
                 if (check.page_hash_entries != check.verified_page_hash_entries)

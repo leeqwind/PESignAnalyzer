@@ -128,6 +128,8 @@ struct CatalogDuplicateCheck {
     std::size_t supported_images = 0;
     std::size_t page_hash_entries = 0;
     std::size_t verified_page_hash_entries = 0;
+    // Optional signed attribute profile. Never a Protected Environment authorization.
+    std::string pe_trust_profile;
 };
 
 struct CatalogMembership {

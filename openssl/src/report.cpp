@@ -147,7 +147,9 @@ std::string membership(const CatalogMembership& m) {
             + ",\"consistentMetadata\":" + (d.consistent_metadata ? "true" : "false")
             + ",\"supportedImages\":" + std::to_string(d.supported_images)
             + ",\"pageHashEntries\":" + std::to_string(d.page_hash_entries)
-            + ",\"verifiedPageHashEntries\":" + std::to_string(d.verified_page_hash_entries) + "}";
+            + ",\"verifiedPageHashEntries\":" + std::to_string(d.verified_page_hash_entries);
+        if (!d.pe_trust_profile.empty()) text += ",\"peTrustProfile\":" + quote(d.pe_trust_profile);
+        text += "}";
     }
     return text + "}";
 }

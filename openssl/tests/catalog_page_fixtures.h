@@ -47,13 +47,20 @@ inline Bytes info() {
     return attr("1.3.6.1.4.1.311.12.2.3", {0x80,0});
 }
 
-inline Bytes named(const std::string& name, const std::string& text) {
+inline Bytes name_value(const std::string& name, const std::string& text, const Bytes& flags) {
     Bytes key, value;
     for (const unsigned char ch : name) key.insert(key.end(), {0,ch});
     for (const unsigned char ch : text) value.insert(value.end(), {ch,0});
     value.insert(value.end(), {0,0});
-    return attr("1.3.6.1.4.1.311.12.2.1", tlv(0x30, join({
-        tlv(0x1e, key), tlv(2, {0x10,1,0,1}), tlv(4, value)})));
+    return tlv(0x30, join({tlv(0x1e, key), tlv(2, flags), tlv(4, value)}));
+}
+
+inline Bytes named(const std::string& name, const std::string& text, const Bytes& flags = {0x10,1,0,1}) {
+    return attr("1.3.6.1.4.1.311.12.2.1", name_value(name, text, flags));
+}
+
+inline Bytes extension(const std::string& name, const std::string& text, const Bytes& flags = {1,0,1}) {
+    return tlv(0x30, concat(oid("1.3.6.1.4.1.311.12.2.1"), tlv(4, name_value(name, text, flags))));
 }
 
 inline Bytes indirect(const Bytes& digest, const Bytes& image, const char* subject = "1.3.6.1.4.1.311.2.1.15") {

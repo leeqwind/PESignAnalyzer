@@ -241,7 +241,7 @@ PESignAnalyzerOpenSSL.exe --strict-timestamps --verify-duplicate-members --catal
 
 - 每条记录都具有唯一的 PE 成员信息和唯一的同条目间接数据，算法、类型和摘要匹配。
   完整记录相同也逐条检查。不同的 `Hint` 或 `File` 值仅作名称，不能选择记录。
-  `OSAttr` 必须一致。未知属性、`PETrusted`、不支持的编码或元数据冲突均拒绝。
+  成员 `OSAttr` 必须一致。未知属性、不支持的编码或元数据冲突均拒绝。
 - 映像数据必须是支持的空文件链接或 SHA-256 页哈希形式。对带页表的记录使用 4 KiB PE
   布局重算头部和节数据，逐字节比较偏移、摘要、末页补零结果和终止记录。任一页表不匹配、
   无法重算或有多余内容即失败。无页表记录不能覆盖其他记录的页哈希要求。
@@ -249,6 +249,19 @@ PESignAnalyzerOpenSSL.exe --strict-timestamps --verify-duplicate-members --catal
   支持的映像数 `supportedImages`、带页表的记录数 `pageHashEntries` 和页表核验通过的记录数
   `verifiedPageHashEntries`。这些计数按成员记录统计。唯一成员仍沿用原规则。
   目录签名、时间戳、链和吊销验证独立生效，主文件结果及普通目录回退不变。
+
+对带 [Protected Environment 附加标记](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/inf-signatureattributes-section)
+的重复成员，仅支持同一已签名 CTL 内的以下组合，记录顺序不限。
+
+- 目录扩展含唯一的 `PE=TRUSTED`，只允许另有各一个 `PackageName` 和 `OSAttr`。
+  这些扩展及下述附加 `File` 的[属性标志](https://learn.microsoft.com/en-us/windows/win32/api/mscat/ns-mscat-cryptcatattribute)
+  必须为 `0x00010001`。它们在 CTL 签名覆盖范围内，未设置属性级认证位。
+- 恰好两条记录。普通记录含空映像链接和 `Hint`，附加记录含已验证的页表、
+  `PETrusted=1`、`File` 和 `Hint`。`PETrusted` 与两个 `Hint` 的标志均须为 `0x10010001`。
+  两条不同的 `组件名\文件名` 提示必须与 `File` 的文件名逐字节相符。两段仅允许 ASCII
+  字母、数字、下划线、连字符及内部点号。验证器不访问提示路径。
+- `duplicateCheck.peTrustProfile` 的 `metadata_only` 仅表示识别了属性组合。仍须检查配对的
+  `verification`。即使通过也仅证明普通 Authenticode 文件绑定，不授予受保护环境权限。
 
 ### 观察 Windows 选取的签名来源
 
@@ -547,8 +560,9 @@ With independent evidence only, `--verify-duplicate-members` (C++
 `Options::verify_duplicate_members`) can return `verified_duplicates` for
 Microsoft v2 PE SHA-256 members. Every record must bind the same image with
 unique typed indirect data, supported member information and compatible
-attributes. Only recognized name values may vary. Unknown attributes,
-`PETrusted`, inconsistent OS constraints and malformed encodings fail.
+attributes. Only recognized name values may vary within an ordinary
+profile. Unknown attributes, inconsistent member OS constraints and
+malformed encodings fail.
 Each supported PE image link is either empty or carries a SHA-256 page table.
 Every declared table must match the recomputed 4 KiB header and section
 pages, offsets and terminal record. `catalogMembership.duplicateCheck`
@@ -556,6 +570,24 @@ retains the original `kind`, `consistentMetadata`, `supportedImages`,
 `pageHashEntries` and `verifiedPageHashEntries`. Counts refer to entries.
 This option leaves unique members, primary verification, fallback and all
 signature, chain, revocation and timestamp requirements unchanged.
+
+For duplicates carrying a [Protected Environment annotation](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/inf-signatureattributes-section),
+only the following combination within one signed CTL is supported in either order.
+
+- One `PE=TRUSTED` catalog extension, optionally one each of `PackageName` and
+  `OSAttr`. These and the supplementary `File` require [flags](https://learn.microsoft.com/en-us/windows/win32/api/mscat/ns-mscat-cryptcatattribute)
+  `0x00010001`. The CTL signature covers them even though the attribute-level
+  authentication bit is clear.
+- Exactly two records. The ordinary entry has an empty image link and a
+  `Hint`. The additional entry has a verified page table, `PETrusted=1`,
+  `File` and `Hint`. Both hints and `PETrusted` require flags `0x10010001`.
+  The two distinct `component\basename` hints must match `File` byte for byte
+  on the basename. Each part permits only ASCII letters, digits, underscores,
+  hyphens and interior dots. No hint is resolved on disk.
+- `duplicateCheck.peTrustProfile` of `metadata_only` describes the attribute
+  combination. Check the pair's `verification` for the actual verdict.
+  Success establishes ordinary Authenticode membership only and grants
+  no Protected Environment authorization.
 
 Strict timestamp diagnostics include the original times for validity failures
 and both digests for a single additional ESS reference that does not match the

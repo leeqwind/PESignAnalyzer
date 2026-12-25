@@ -138,7 +138,7 @@ P7 catalog(const Fixtures& fixtures, const Bytes& member) {
     ssl_check(PKCS7_add_certificate(p7.get(), fixtures.intermediate.get()) == 1, "catalog intermediate");
     return p7;
 }
-Bytes microsoft_ctl_entries(const Bytes& entries, bool v2) {
+Bytes microsoft_ctl_entries(const Bytes& entries, bool v2, const Bytes& extensions = {}) {
     const auto usage = tlv(0x30, oid("1.3.6.1.4.1.311.12.1.1"));
     const auto list_identifier = tlv(0x04, Bytes(16, 0x37));
     const Bytes sequence_number{0x02,0x01,0x01};
@@ -146,7 +146,7 @@ Bytes microsoft_ctl_entries(const Bytes& entries, bool v2) {
     const auto algorithm = tlv(0x30, concat(oid(v2 ? "1.3.6.1.4.1.311.12.1.3" : "1.3.6.1.4.1.311.12.1.2"),
                                            Bytes{0x05,0x00}));
     return tlv(0x30, concat(concat(concat(concat(concat(usage, list_identifier), sequence_number), time), algorithm),
-                           tlv(0x30, entries)));
+                           concat(tlv(0x30, entries), extensions)));
 }
 Bytes microsoft_ctl_entry(const Bytes& member, const Bytes& attributes) {
     return tlv(0x30, concat(tlv(0x04, member), tlv(0x31, attributes)));
@@ -2034,6 +2034,115 @@ int run(int argc, Char** argv) {
                 require(result.catalog_discovery->candidates.at(0).verification.overall == "valid" &&
                         pesign::to_json(result).find("\"verifiedPageHashEntries\":1") != std::string::npos,
                         "independent discovery lost verified evidence");
+            }},
+            {"PETrusted annotations require a complete ordinary binding and an independently verified page table", [&] {
+                using namespace catalog_pe;
+                const auto pe = sample(true);
+                const auto digest = image_hash(pe, true);
+                const auto plain_data = indirect(digest, plain());
+                const auto table = pages(pe, true);
+                const auto page_data = indirect(digest, paged(table));
+                const auto entry = [&](std::vector<Bytes> fields) {
+                    return microsoft_ctl_entry(digest, attributes(std::move(fields)));
+                };
+                const Bytes flags{1,0,1};
+                const auto marker = named("PETrusted", "1");
+                const auto file = named("File", "test.exe", flags);
+                const auto hint1 = named("Hint", "component.one\\test.exe");
+                const auto hint2 = named("Hint", "component.two\\test.exe");
+                const auto ordinary = entry({info(), plain_data, hint1});
+                const auto extra = entry({info(), page_data, marker, file, hint2});
+                const auto pair = concat(ordinary, extra);
+                const auto trusted = extension("PE","TRUSTED");
+                const auto global = join({trusted, extension("PackageName","example"), extension("OSAttr","2:10.0")});
+                auto opts = options(fixtures);
+                opts.strict_timestamps = true;
+                opts.catalog_evidence = fixtures.directory / "protected.cat";
+                const auto sign = [&](const Bytes& records, const Bytes& attrs) {
+                    const auto ext = attrs.empty() ? Bytes{} : tlv(0xa0, tlv(0x30, attrs));
+                    return signed_catalog(fixtures, microsoft_ctl_entries(records, true, ext));
+                };
+                const auto analyze = [&](PKCS7* cat) {
+                    write(opts.catalog_evidence, der(cat, i2d_PKCS7));
+                    return pesign::analyze_bytes(pe, opts);
+                };
+                const auto check = [&](const Bytes& entries, const Bytes& extensions, bool pass) {
+                    const auto r = analyze(sign(entries, extensions).get());
+                    const auto& e = r.catalog_evidence.value();
+                    const auto& m = e.signatures.at(0).catalog_membership.value();
+                    require(r.status == "unsigned" && e.catalog_verification == "valid" &&
+                            e.verification.overall == (pass ? "valid" : "invalid") &&
+                            (m.status == "verified_duplicates") == pass &&
+                            m.duplicate_check.has_value() == opts.verify_duplicate_members, "PETrusted pair verdict");
+                    if (pass) {
+                        const auto& d = *m.duplicate_check;
+                        require(m.identifiers == 2 && m.matching_indirect_data == 2 && d.consistent_metadata &&
+                                d.supported_images == 2 && d.page_hash_entries == 1 && d.verified_page_hash_entries == 1 &&
+                                d.kind == "duplicate_pe_metadata" && d.pe_trust_profile == "metadata_only" &&
+                                pesign::to_json(r).find("\"peTrustProfile\":\"metadata_only\"") != std::string::npos,
+                                "PETrusted scope or binding checks lost");
+                    }
+                };
+                check(pair, global, false);
+                opts.verify_duplicate_members = true;
+                check(pair, global, true);
+                check(concat(extra, ordinary), trusted, true);
+                for (const auto& attrs : {Bytes{}, extension("PE","UNTRUSTED"), extension("PE","TRUSTED",{0x10,1,0,1}),
+                     concat(global, trusted), concat(global, extension("PE","0")), concat(global, extension("Other","1")),
+                     concat(global, extension("OSAttr","2:6.1")), concat(global, {0})})
+                    check(pair, attrs, false);
+                auto bad_pages = table;
+                bad_pages[4] ^= 1;
+                for (const auto& invalid : {entry({info(),page_data,marker,hint2}),
+                     entry({info(),page_data,file,hint2}), entry({info(),page_data,marker,file}),
+                     entry({info(),plain_data,marker,file,hint2}), entry({info(),page_data,marker,file,hint1}),
+                     entry({info(),page_data,marker,file,hint2,marker}), entry({info(),page_data,marker,file,hint2,file}),
+                     entry({info(),page_data,marker,file,hint2,hint1}), entry({info(),page_data,marker,file,hint2,named("OSAttr","2:6.1")}),
+                     entry({info(),indirect(digest,paged(bad_pages)),marker,file,hint2}),
+                     entry({info(),indirect(Bytes(32),paged(table)),marker,file,hint2})}) {
+                    check(concat(ordinary, invalid), global, false);
+                }
+                for (const auto& bad : {named("PETrusted","0"), named("PETrusted","01"), named("PETrusted","1",flags),
+                     named("PETrusted","1",{0x20,1,0,1}), named("PETrusted","1",{0x10,5,0,1})})
+                    check(concat(ordinary, entry({info(),page_data,bad,file,hint2})), global, false);
+                for (const auto& bad : {named("File","test.exe"), named("File","test.exe",{0x20,1,0,1}),
+                     named("File","test.exe",{0,1,0,1}), named("File","other.exe",flags), named("File","..\\test.exe",flags)})
+                    check(concat(ordinary, entry({info(),page_data,marker,bad,hint2})), global, false);
+                for (const auto& bad : {named("Hint","dir\\test.exe",flags), named("Hint","dir\\other.exe"),
+                     named("Hint","..\\test.exe"), named("Hint","dir\\sub\\test.exe"), named("Hint","test.exe")})
+                    check(concat(entry({info(),plain_data,bad}),extra), global, false);
+                check(concat(entry({info(),page_data,hint1}), extra), global, false);
+                check(concat(entry({info(),page_data,hint1}),entry({info(),plain_data,marker,file,hint2})), global, false);
+                check(concat(entry({info(),indirect(Bytes(32),plain()),hint1}),extra), global, false);
+                check(concat(extra, extra), global, false);
+                check(concat(pair, ordinary), global, false);
+                check(concat(ordinary, pair), global, false);
+                // Vary only a signed package label, leaving the two bindings and PE marker intact.
+                auto encoded = der(sign(pair, global).get(), i2d_PKCS7);
+                const auto label = extension("PackageName","example");
+                auto pos = std::search(encoded.begin(), encoded.end(), label.begin(), label.end());
+                require(pos != encoded.end(), "missing signed extension");
+                pos[label.size() - 4] ^= 1;
+                write(opts.catalog_evidence, encoded);
+                const auto tampered = pesign::analyze_bytes(pe, opts).catalog_evidence.value();
+                require(tampered.catalog_verification == "invalid" && tampered.verification.overall == "invalid",
+                        "CTL extension change escaped CMS verification");
+                auto nested = sign(pair, global);
+                auto missing = sign(pair, {});
+                unsigned_attribute(sk_PKCS7_SIGNER_INFO_value(nested->d.sign->signer_info,0),
+                                   "1.3.6.1.4.1.311.2.4.1", der(missing.get(), i2d_PKCS7));
+                const auto rejected = analyze(nested.get()).catalog_evidence.value();
+                require(rejected.verification.overall == "invalid" && rejected.issues.at(0).signature_index == 1,
+                        "PE extension borrowed across signed CTLs");
+                auto broken = sign(pair, global);
+                sk_PKCS7_SIGNER_INFO_value(broken->d.sign->signer_info,0)->enc_digest->data[0] ^= 1;
+                require(analyze(broken.get()).catalog_evidence->verification.overall == "invalid", "PE bypassed CMS");
+                auto timed = sign(pair, global);
+                attach_timing(timed.get(), fixtures, TimingCase::changed);
+                require(analyze(timed.get()).catalog_evidence->verification.overall == "invalid", "PE bypassed timestamp");
+                opts.strict_timestamps = false;
+                check(pair, global, true);
+                check(pair, {}, false);
             }},
             {"Catalog evidence counts conflicting identifiers and checks every signed CTL", [&] {
                 auto opts = options(fixtures);
