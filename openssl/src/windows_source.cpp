@@ -128,8 +128,13 @@ StrictCatalogSelection select_strict_catalog(const CatalogDiscovery& d, const An
     if (source.kind != "catalog" || (source.status != "unique" && source.status != "identical_copies") ||
         matches.empty()) return {"unavailable", {}, {}, "unresolved_windows_source"};
     const auto& original = d.candidates.at(matches.front());
+    // Even a fully verified catalog pair belongs only to its own input.
+    // In particular, a language-neutral module cannot vouch for its MUI.
+    const auto member = hex_bytes(options.catalog_member_sha256);
     for (auto i : matches) {
         const auto& copy = d.candidates.at(i);
+        if (member.size() != 64 || copy.member_sha256 != member)
+            return {"unavailable", {}, {}, "different_catalog_member"};
         if (copy.catalog_sha256 != original.catalog_sha256 || copy.verification.overall != original.verification.overall ||
             copy.catalog_verification != original.catalog_verification)
             return {"unavailable", {}, {}, "inconsistent_copies"};
@@ -138,7 +143,6 @@ StrictCatalogSelection select_strict_catalog(const CatalogDiscovery& d, const An
 
     if (options.catalog_member_kind != CatalogMemberKind::pe || options.catalog_member_sha256.size() != 32)
         return {"ineligible", {}, {}, "unsupported_member"};
-    const auto member = hex_bytes(options.catalog_member_sha256);
     for (auto i : matches) {
         const auto& copy = d.candidates[i];
         const auto* signer = bound_pe_signer(copy, member, options.revocation);
@@ -336,6 +340,40 @@ bool same_input(HANDLE file, const std::vector<std::uint8_t>& bytes) {
     return SetFilePointerEx(file, {}, nullptr, FILE_BEGIN) != FALSE;
 }
 
+// Only query the observed input. No inferred sibling or language path
+// should be opened or supply evidence for this file.
+std::optional<WindowsMuiResource> mui_resource(const std::filesystem::path& file) {
+    struct Buffer {
+        FILEMUIINFO info;
+        WCHAR extra[LOCALE_NAME_MAX_LENGTH];
+    } buffer{};
+    auto& info = buffer.info;
+    DWORD size = sizeof(buffer);
+    info.dwSize = size;
+    info.dwVersion = MUI_FILEINFO_VERSION;
+    if (!GetFileMUIInfo(MUI_QUERY_TYPE | MUI_QUERY_CHECKSUM | MUI_QUERY_LANGUAGE_NAME,
+                        file.c_str(), &info, &size) || size > sizeof(buffer) || size < sizeof(info) ||
+        (info.dwFileType != MUI_FILETYPE_LANGUAGE_NEUTRAL_MAIN &&
+         info.dwFileType != MUI_FILETYPE_LANGUAGE_NEUTRAL_MUI)) return {};
+    WindowsMuiResource result;
+    result.type = info.dwFileType == MUI_FILETYPE_LANGUAGE_NEUTRAL_MAIN ? "main" : "language_specific";
+    result.checksum = hex_bytes({info.pChecksum, info.pChecksum + sizeof(info.pChecksum)});
+    result.service_checksum = hex_bytes({info.pServiceChecksum, info.pServiceChecksum + sizeof(info.pServiceChecksum)});
+    const auto offset = info.dwLanguageNameOffset;
+    if (!offset) return result;
+    if (offset < offsetof(FILEMUIINFO, abBuffer) || offset >= size || offset % sizeof(WCHAR)) return {};
+    const auto* bytes = reinterpret_cast<const BYTE*>(&buffer);
+    for (std::size_t i = offset; i + sizeof(WCHAR) <= size; i += sizeof(WCHAR)) {
+        WCHAR c;
+        std::memcpy(&c, bytes + i, sizeof(c));
+        if (!c) return result;
+        if (!((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+              (c >= L'0' && c <= L'9') || c == L'-' || c == L'_')) return {};
+        result.language.push_back(static_cast<char>(c));
+    }
+    return {};
+}
+
 std::string member_tag(const CRYPT_PROVIDER_DATA& provider) {
     if (provider.cbStruct < offsetof(CRYPT_PROVIDER_DATA, pPDSip) + sizeof(provider.pPDSip) ||
         provider.dwSubjectChoice != CPD_CHOICE_SIP) return {};
@@ -413,6 +451,8 @@ WindowsSignatureSource windows_signature_source(const std::filesystem::path& fil
     } else {
         result.diagnostic = "No identifiable Windows signature, native state " + std::to_string(info.state);
     }
+    if (bytes.size() >= 2 && bytes[0] == 'M' && bytes[1] == 'Z')
+        result.mui_resource = mui_resource(file);
 #else
     (void)file;
     (void)bytes;

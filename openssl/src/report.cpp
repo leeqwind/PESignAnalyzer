@@ -245,11 +245,17 @@ static std::string catalog_json(const CatalogEvidence& c) {
         + ",\"errors\":" + array(c.errors, quote) + "}";
 }
 
+static std::string mui_json(const WindowsMuiResource& m) {
+    return "{\"type\":" + quote(m.type) + ",\"language\":" + quote(m.language)
+        + ",\"checksum\":" + quote(m.checksum) + ",\"serviceChecksum\":" + quote(m.service_checksum) + "}";
+}
+
 static std::string source_json(const WindowsSignatureSource& s) {
     return "{\"kind\":" + quote(s.kind) + ",\"status\":" + quote(s.status)
         + ",\"signerSha256\":" + quote(s.signer_sha256)
         + ",\"signatureValueSha256\":" + quote(s.signature_value_sha256)
         + (s.observed_member_tag.empty() ? "" : ",\"observedMemberTag\":" + quote(s.observed_member_tag))
+        + (s.mui_resource ? ",\"muiResource\":" + mui_json(*s.mui_resource) : "")
         + ",\"matchingCandidates\":" + array(s.matching_candidates, [](std::size_t i) { return std::to_string(i); })
         + ",\"diagnostic\":" + quote(s.diagnostic) + "}";
 }

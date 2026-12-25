@@ -213,6 +213,15 @@ struct CatalogEvidence {
     std::size_t windows_sha1_rank = 0;
 };
 
+// Windows resource configuration of the input itself. These checksums
+// describe resource compatibility and never bind a file to a signature.
+struct WindowsMuiResource {
+    std::string type; // main or language_specific
+    std::string language;
+    std::string checksum;
+    std::string service_checksum;
+};
+
 // Diagnostic only. Neither a native decision nor a different candidate can
 // substitute for verification of the input or any individual catalog pair.
 struct WindowsSignatureSource {
@@ -224,6 +233,7 @@ struct WindowsSignatureSource {
     std::string diagnostic;
     // Native SIP observation, independent of the project's SHA-256 membership gate.
     std::string observed_member_tag;
+    std::optional<WindowsMuiResource> mui_resource;
 };
 
 // A reference into the independently verified evidence, never a replacement

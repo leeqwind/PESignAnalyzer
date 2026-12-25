@@ -1982,6 +1982,97 @@ int run(int argc, Char** argv) {
                 require(choose(a).source == "windows_catalog" && a.strict_signature_selection->candidate_index == 0 &&
                         !a.strict_signature_selection->signature_index, "embedded displaced verified Windows pair");
             }},
+            {"MUI resource metadata never transfers a module's catalog trust", [&] {
+                auto opts = options(fixtures);
+                opts.strict_timestamps = true;
+                opts.windows_signature_source = true;
+                const auto pe = catalog_pe::sample();
+                auto module = pe;
+                module.back() ^= 1;
+                const auto own_hash = image_hash(pe);
+                const auto module_hash = image_hash(module);
+                const auto content = indirect_data(image_hash(pe, false, EVP_sha1()), NID_sha1);
+                auto p7 = signed_data(content);
+                signer(p7.get(), fixtures.code.get(), fixtures.signer_key.get(), content_bytes(content),
+                       spc_oid, "260102030405Z", EVP_sha1());
+                ssl_check(PKCS7_add_certificate(p7.get(), fixtures.intermediate.get()) == 1, "issuer");
+                attach_counter(p7.get(), fixtures, false, nullptr, nullptr, nullptr, false, EVP_sha1());
+                const auto bytes = attach(pe, p7.get());
+                auto a = pesign::analyze_bytes(bytes, opts);
+                a.file = "zh-CN/component.dll.mui";
+                const auto& leaf = a.signatures.at(0).signers.at(0);
+                require(a.verification.overall == "valid" && leaf.verification.timestamp == "valid" &&
+                        leaf.timestamps.at(0).type == "pkcs9" && leaf.digest_algorithm.oid == "1.3.14.3.2.26",
+                        "legacy resource fixture should pass primary verification");
+                const auto catalog_path = fixtures.directory / "resource-pair.cat";
+                const auto save = [&](const Bytes& digest, TimingCase timing) {
+                    auto ctl = signed_catalog(fixtures, microsoft_ctl({digest}, true,
+                        catalog_pe::indirect(digest, catalog_pe::plain())));
+                    attach_timing(ctl.get(), fixtures, timing);
+                    write(catalog_path, der(ctl.get(), i2d_PKCS7));
+                };
+                auto explicit_pair = options(fixtures);
+                explicit_pair.strict_timestamps = true;
+                explicit_pair.catalog_evidence = catalog_path;
+                const auto pair = [&](const Bytes& input) {
+                    auto c = pesign::analyze_bytes(input, explicit_pair).catalog_evidence.value();
+                    c.windows_sha256_rank = 1;
+                    return c;
+                };
+                save(module_hash, TimingCase::valid);
+                const auto trusted_module = pair(module);
+                const auto wrong_member = pair(bytes);
+                require(trusted_module.verification.overall == "valid" &&
+                        wrong_member.catalog_verification == "valid" && wrong_member.verification.overall == "invalid" &&
+                        wrong_member.signatures.at(0).catalog_membership->status == "missing",
+                        "resource incorrectly inherited membership in the module catalog");
+                save(own_hash, TimingCase::shifted_legacy);
+                const auto failed = pair(bytes);
+                require(failed.verification.timestamp == "invalid" && !failed.issues.empty(),
+                        "resource timestamp failure missing");
+
+                pesign::detail::AnalysisContext policy(opts);
+                policy.catalog_member_sha256 = own_hash;
+                auto& d = a.catalog_discovery.emplace();
+                d.source = "windows";
+                d.status = "complete";
+                auto& source = d.windows_source.emplace();
+                source.kind = "catalog";
+                source.mui_resource = pesign::WindowsMuiResource{"language_specific", "zh-CN",
+                    std::string(32, 'A'), std::string(32, 'B')};
+                const auto select = [&] {
+                    const auto& s = d.candidates.at(0).signatures.at(0).signers.at(0);
+                    source.signer_sha256 = s.certificate_sha256;
+                    source.signature_value_sha256 = s.signature_value_sha256;
+                    pesign::detail::match_windows_source(source, d);
+                    d.strict_selection = pesign::detail::select_strict_catalog(d, policy);
+                    a.strict_signature_selection = pesign::detail::select_strict_signature(a, policy);
+                    return a.strict_signature_selection->source;
+                };
+                // Simulate an otherwise trusted pair from another analysis, even
+                // with the same signer, path, language and resource checksums.
+                d.candidates = {trusted_module};
+                require(select() == "none" && d.strict_selection->reason == "different_catalog_member",
+                        "verified module pair was reused as native resource evidence");
+                d.candidates = {failed, trusted_module};
+                require(select() == "none" && d.strict_selection->status == "no_alternative" &&
+                        a.strict_signature_selection->reason == "sha256_embedded_required" &&
+                        d.candidates[0].verification.timestamp == "invalid" && a.verification.overall == "valid" &&
+                        source.matching_candidates == std::vector<std::size_t>{0},
+                        "legacy embedded or unrelated catalog displaced failed resource evidence");
+                const auto json = pesign::to_json(a);
+                require(json.find("\"muiResource\":{\"type\":\"language_specific\",\"language\":\"zh-CN\"") !=
+                        std::string::npos && json.find("\"serviceChecksum\":\"" + std::string(32, 'B') + "\"") !=
+                        std::string::npos && pesign::to_text(a).find("\"muiResource\"") != std::string::npos,
+                        "missing resource metadata");
+                source.mui_resource.reset();
+                require(select() == "none" && pesign::to_json(a).find("muiResource") == std::string::npos,
+                        "missing resource metadata changed verification");
+                save(own_hash, TimingCase::valid);
+                d.candidates = {pair(bytes)};
+                require(select() == "windows_catalog" && a.strict_signature_selection->candidate_index == 0,
+                        "valid resource-specific SHA-256 catalog was ignored");
+            }},
             {"Native source correlation preserves invalid timestamps and duplicate catalog paths", [&] {
                 auto opts = options(fixtures);
                 opts.strict_timestamps = true;

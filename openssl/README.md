@@ -305,6 +305,19 @@ Windows 观察依赖可选导出 `WTGetSignatureInfo`，其接口不具备公开
 仅对有路径且与已读内容逐字节一致的文件查询。此处记录目录优先查询的结果。
 PowerShell 还可能在该查询失败后回退到直接文件验证。分析器不在缺少原生证据时猜测来源。
 
+#### MUI 资源与主模块
+
+在 Windows 上启用 `--windows-signature-source` 时，如果系统能识别输入 PE 的分离资源配置，
+`catalogDiscovery.windowsSource.muiResource` 提供该文件的 `type`（`main` 或
+`language_specific`）、`language`、`checksum` 和 `serviceChecksum`。未取得信息时省略该对象。
+语言和两项 128 位校验值来自 [GetFileMUIInfo](https://learn.microsoft.com/windows/win32/api/winnls/nf-winnls-getfilemuiinfo)。
+它们用于[资源版本关联](https://learn.microsoft.com/windows/win32/intl/mui-resource-management)，不参与签名验证。
+
+对比时可将主模块和语言文件一同传给 `--batch`。每个输入单独验证，工具不会按文件名推断或打开
+另一个模块。即使两个校验值都一致、Windows 能定位资源、主模块已受信，语言文件仍须有自己的
+签名证据。严格目录选取会再次核对候选配对的成员 SHA-256 与当前输入的摘要。
+来自其他输入的配对会得到 `unavailable` 和 `different_catalog_member`。
+
 #### 自动选取独立的严格验证证据
 
 同时开启 `--windows-signature-source --strict-timestamps` 后，读取
@@ -680,6 +693,18 @@ Other states are `incomplete`, `unmatched`, `not_catalog` and `unavailable`.
 Catalog file size, SHA-256 and the one-based Windows SHA-256/SHA-1 enumeration
 positions do not establish trust. The candidate list remains sorted by path.
 No observed source grants trust or changes the main verdict or exit code.
+
+On Windows, the optional `catalogDiscovery.windowsSource.muiResource`
+describes the input's split resource configuration when available.
+[GetFileMUIInfo](https://learn.microsoft.com/windows/win32/api/winnls/nf-winnls-getfilemuiinfo)
+supplies the `type` (`main` or `language_specific`), `language`, `checksum`
+and `serviceChecksum`. These 128-bit checksums describe
+[resource compatibility](https://learn.microsoft.com/windows/win32/intl/mui-resource-management).
+They never establish trust. Pass both files explicitly with `--batch` to compare
+them. The analyzer does not infer a companion path. Each input needs its own
+signature evidence, even when both resource checksums match. Strict catalog
+selection rechecks the member SHA-256 against the current input and reports
+`unavailable` with `different_catalog_member` for a pair from a different member.
 
 Combining `--windows-signature-source` and `--strict-timestamps` automatically
 reports `catalogDiscovery.strictSelection` separately from `windowsSource`.
