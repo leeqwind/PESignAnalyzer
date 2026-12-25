@@ -63,29 +63,42 @@ bool verified_pair(const CatalogEvidence& c) {
     return c.errors.empty() && c.catalog_verification == "valid" && c.verification.overall == "valid";
 }
 
-// Only for choosing an alternative. Never infer a binding from the database
-// rank, the native tag, or another SignerInfo in the same catalog.
-const Signer* bound_pe_signer(const CatalogEvidence& c, const std::string& member, RevocationMode mode) {
-    if (c.digest_kind != "authenticode" || !c.windows_sha256_rank || c.member_sha256 != member ||
-        !c.legacy_member_sha1.empty() || c.catalog_sha256.size() != 64 || !c.errors.empty() ||
+bool comparable_signer(const Signer& signer, RevocationMode mode) {
+    const auto& v = signer.verification;
+    return signer.digest_algorithm.oid == sha256_oid && signer.certificate_sha256.size() == 64 &&
+        signer.subject_der_sha256.size() == 64 && signer.signature_value_sha256.size() == 64 &&
+        v.chain.size() >= 2 && v.chain.front().sha256_thumbprint == signer.certificate_sha256 &&
+        v.chain.back().sha256_thumbprint.size() == 64 && v.cms_signature == "valid" &&
+        v.signed_content == "valid" && v.signature_value == "valid" &&
+        (v.revocation == "good" || (mode == RevocationMode::none && v.revocation == "not_checked"));
+}
+
+bool same_identity(const Signer& a, const Signer& b) {
+    return a.subject_der_sha256 == b.subject_der_sha256 &&
+        a.verification.chain.back().sha256_thumbprint == b.verification.chain.back().sha256_thumbprint;
+}
+
+const Signer* single_ctl_signer(const CatalogEvidence& c, const std::string& member, RevocationMode mode) {
+    if (c.digest_kind != "authenticode" || c.member_sha256 != member ||
+        c.catalog_sha256.size() != 64 || !c.errors.empty() ||
         !c.warnings.empty() || c.signatures.size() != 1) return nullptr;
     const auto& sig = c.signatures.front();
     if (sig.parent_signature != -1 || sig.content_type != "1.3.6.1.4.1.311.10.1" ||
         sig.signers.size() != 1 || !sig.catalog_membership) return nullptr;
     const auto& m = *sig.catalog_membership;
-    if (m.status != "verified" || m.algorithm != "SHA-256" ||
-        (m.pe_image_check != "plain" && m.pe_image_check != "verified_pages") ||
-        m.identifiers != 1 || m.matching_indirect_data != 1) return nullptr;
+    if (m.identifiers != 1 || m.matching_indirect_data != 1) return nullptr;
     const auto& signer = sig.signers.front();
-    const auto& v = signer.verification;
-    if (signer.digest_algorithm.oid != sha256_oid || signer.certificate_sha256.size() != 64 ||
-        signer.subject_der_sha256.size() != 64 || signer.signature_value_sha256.size() != 64 ||
-        v.chain.size() < 2 || v.chain.front().sha256_thumbprint != signer.certificate_sha256 ||
-        v.chain.back().sha256_thumbprint.size() != 64 || v.content_digest != "valid" ||
-        v.cms_signature != "valid" || v.signed_content != "valid" || v.signature_value != "valid" ||
-        (v.revocation != "good" && !(mode == RevocationMode::none && v.revocation == "not_checked")))
-        return nullptr;
-    return &signer;
+    return comparable_signer(signer, mode) ? &signer : nullptr;
+}
+
+// Never infer a binding from the database rank, the native tag, or another SignerInfo.
+const Signer* bound_pe_signer(const CatalogEvidence& c, const std::string& member, RevocationMode mode) {
+    if (!c.windows_sha256_rank || !c.legacy_member_sha1.empty()) return nullptr;
+    const auto* signer = single_ctl_signer(c, member, mode);
+    if (!signer || signer->verification.content_digest != "valid") return nullptr;
+    const auto& m = *c.signatures.front().catalog_membership;
+    return m.status == "verified" && m.algorithm == "SHA-256" &&
+        (m.pe_image_check == "plain" || m.pe_image_check == "verified_pages") ? signer : nullptr;
 }
 
 bool unresolved_timing_reference(const CatalogEvidence& c, const Signer& signer) {
@@ -146,8 +159,7 @@ StrictCatalogSelection select_strict_catalog(const CatalogDiscovery& d, const An
         // Name and chain end are additional restrictions on a fully trusted
         // pair. Neither proves key continuity or grants trust to the other.
         if (v.overall == "valid" && v.certificate_chain == "trusted" && v.timestamp == "valid" &&
-            signer->subject_der_sha256 == observed.subject_der_sha256 &&
-            v.chain.back().sha256_thumbprint == observed.verification.chain.back().sha256_thumbprint)
+            same_identity(*signer, observed))
             result.eligible_candidates.push_back(i);
     }
     if (result.eligible_candidates.empty()) return result;
@@ -167,6 +179,106 @@ StrictCatalogSelection select_strict_catalog(const CatalogDiscovery& d, const An
     result.candidate_index = eligible.front();
     result.reason = same_certificate(eligible.front()) ? "same_certificate" : "same_subject_and_chain_end";
     return result;
+}
+
+namespace {
+// A legacy tag can identify the failed native observation. It never
+// authenticates the PE. Require an independently trusted CTL and the exact
+// same leaf on the embedded SHA-256 signature for this case.
+bool legacy_only(const CatalogEvidence& c, const Signer& signer, const WindowsSignatureSource& source,
+                 const AnalysisContext& options) {
+    const auto& m = *c.signatures.front().catalog_membership;
+    const auto& v = signer.verification;
+    return c.windows_sha1_rank && !c.windows_sha256_rank && options.catalog_member_sha1.size() == 20 &&
+        c.legacy_member_sha1 == hex_bytes(options.catalog_member_sha1) &&
+        source.observed_member_tag == c.legacy_member_sha1 &&
+        m.status == "legacy_sha1_only" && m.algorithm == "SHA-1" &&
+        c.catalog_verification == "valid" && c.verification.overall == "invalid" &&
+        c.issues.size() == 1 && c.issues.front().code == "catalog_member_legacy_sha1_only" &&
+        v.overall == "invalid" && v.content_digest == "unsupported" &&
+        v.certificate_chain == "trusted" && v.timestamp == "valid";
+}
+
+bool valid_record(const Analysis& a, std::size_t i) {
+    const auto& s = a.signatures[i];
+    if (s.certificate_record >= a.certificate_records.size() ||
+        a.certificate_records[s.certificate_record].type != 2 || s.catalog_membership ||
+        s.content_type != "1.3.6.1.4.1.311.2.1.4" || s.status != "valid" ||
+        s.verification.overall != "valid" || s.signers.empty()) return false;
+    if (s.parent_signature == -1) return s.parent_signer == -1;
+    const auto parent = static_cast<std::size_t>(s.parent_signature);
+    return parent < i && a.signatures[parent].certificate_record == s.certificate_record &&
+        static_cast<std::size_t>(s.parent_signer) < a.signatures[parent].signers.size();
+}
+
+StrictSignatureSelection choose_embedded(const Analysis& a, const Signer& observed,
+                                         bool legacy, RevocationMode mode) {
+    StrictSignatureSelection best{"none", "sha256_embedded_required", {}, {}, {}};
+    bool exact = false, ambiguous = false;
+    for (std::size_t i = 0; i < a.signatures.size(); ++i) {
+        const auto& sig = a.signatures[i];
+        if (!valid_record(a, i)) return {"none", "invalid_embedded_record", {}, {}, {}};
+        if (sig.digest_algorithm.oid != sha256_oid) continue;
+        if (sig.computed_digest != a.authentihash_sha256 || sig.embedded_digest != sig.computed_digest ||
+            sig.pe_image_check == "page_mismatch" || sig.pe_image_check == "digest_mismatch")
+            return {"none", "embedded_image_mismatch", {}, {}, {}};
+        if (sig.pe_image_check != "plain" && sig.pe_image_check != "verified_pages") continue;
+        for (std::size_t j = 0; j < sig.signers.size(); ++j) {
+            const auto& signer = sig.signers[j];
+            const auto& v = signer.verification;
+            if (v.overall != "valid" || v.content_digest != "valid" || v.certificate_chain != "trusted" ||
+                v.timestamp != "valid" || signer.timestamps.size() != 1 ||
+                signer.timestamps.front().type != "rfc3161" || signer.timestamps.front().digest_algorithm.oid != sha256_oid ||
+                !comparable_signer(signer, mode) || signer.signature_value_sha256 == observed.signature_value_sha256 ||
+                !same_identity(signer, observed)) continue;
+            const bool same = signer.certificate_sha256 == observed.certificate_sha256;
+            if (!same && (legacy || exact)) continue;
+            if (best.signature_index && same == exact) {
+                ambiguous = true;
+                continue;
+            }
+            exact = same;
+            ambiguous = false;
+            best = {"embedded", same ? "same_certificate" : "same_subject_and_chain_end", {}, i, j};
+        }
+    }
+    if (ambiguous) return {"none", "ambiguous_embedded_signer", {}, {}, {}};
+    return best;
+}
+} // namespace
+
+StrictSignatureSelection select_strict_signature(const Analysis& a, const AnalysisContext& options) {
+    if (!options.strict_timestamps || !options.windows_signature_source || !a.catalog_discovery ||
+        !a.catalog_discovery->strict_selection || !a.catalog_discovery->windows_source)
+        return {"none", "unavailable", {}, {}, {}};
+    const auto& d = *a.catalog_discovery;
+    const auto& native = *d.windows_source;
+    const auto& choice = *d.strict_selection;
+    if (d.source != "windows" || d.status != "complete" || !d.warnings.empty() ||
+        native.kind != "catalog" || native.matching_candidates.empty() ||
+        (native.status != "unique" && native.status != "identical_copies"))
+        return {"none", "unresolved_windows_source", {}, {}, {}};
+    if (choice.candidate_index && (choice.status == "windows" || choice.status == "alternative"))
+        return {choice.status + "_catalog", choice.reason, choice.candidate_index, {}, {}};
+
+    const bool legacy = choice.status == "ineligible";
+    if ((!legacy && choice.status != "no_alternative") || options.catalog_member_kind != CatalogMemberKind::pe ||
+        options.catalog_member_sha256.size() != 32 || a.subject != "pe" || a.signature_type != "embedded" ||
+        !a.catalog_file.empty() || a.status != "valid" || a.trust != "trusted" || a.verification.overall != "valid" ||
+        !a.errors.empty() || !a.issues.empty() || !a.warnings.empty() ||
+        a.authentihash_sha256 != hex_bytes(options.catalog_member_sha256))
+        return {"none", "ineligible_evidence", {}, {}, {}};
+    const Signer* observed = nullptr;
+    for (auto i : native.matching_candidates) {
+        const auto& c = d.candidates.at(i);
+        observed = legacy ? single_ctl_signer(c, a.authentihash_sha256, options.revocation)
+                          : bound_pe_signer(c, a.authentihash_sha256, options.revocation);
+        if (!observed || observed->certificate_sha256 != native.signer_sha256 ||
+            observed->signature_value_sha256 != native.signature_value_sha256 ||
+            !(legacy ? legacy_only(c, *observed, native, options) : unresolved_timing_reference(c, *observed)))
+            return {"none", "ineligible_catalog_failure", {}, {}, {}};
+    }
+    return choose_embedded(a, *observed, legacy, options.revocation);
 }
 
 #ifdef _WIN32

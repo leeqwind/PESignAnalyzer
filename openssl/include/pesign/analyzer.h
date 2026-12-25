@@ -135,8 +135,8 @@ struct Signer {
     std::string issuer_common_name;
     std::string certificate_sha1;
     std::string certificate_sha256;
-    std::string signature_value_sha256; // CMS signature octets, for independent catalog comparisons.
-    std::string subject_der_sha256; // Full X.509 Name of the verified catalog signer, not a display name.
+    std::string signature_value_sha256; // CMS signature octets, for independent comparisons.
+    std::string subject_der_sha256; // Full X.509 Name of the verified signer.
 };
 
 // Per signed CTL. Identifier hits alone never establish membership or trust.
@@ -173,6 +173,7 @@ struct Signature {
     std::string computed_digest;
     std::string status = "not_checked"; // Content integrity, independent of trust.
     std::optional<CatalogMembership> catalog_membership; // Independent evidence only.
+    std::string pe_image_check; // Embedded SHA-256 PE selection gate, separate from the primary verdict.
 };
 
 struct CertificateRecord {
@@ -243,6 +244,15 @@ struct CatalogDiscovery {
     std::optional<StrictCatalogSelection> strict_selection;
 };
 
+// References one complete verification. Catalog and embedded indexes are mutually exclusive.
+struct StrictSignatureSelection {
+    std::string source; // windows_catalog, alternative_catalog, embedded or none
+    std::string reason;
+    std::optional<std::size_t> candidate_index; // CatalogDiscovery::candidates
+    std::optional<std::size_t> signature_index; // Analysis::signatures
+    std::optional<std::size_t> signer_index; // Signature::signers
+};
+
 struct Analysis {
     std::string file;
     std::string pe_format;
@@ -264,6 +274,7 @@ struct Analysis {
     std::vector<Issue> issues;
     std::optional<CatalogEvidence> catalog_evidence;
     std::optional<CatalogDiscovery> catalog_discovery;
+    std::optional<StrictSignatureSelection> strict_signature_selection;
 };
 
 // Metadata fields are declarations; verification verdicts are separate and

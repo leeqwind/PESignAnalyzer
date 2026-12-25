@@ -323,7 +323,7 @@ PowerShell 还可能在该查询失败后回退到直接文件验证。分析器
 `eligibleCandidates` 按优先级列出本次可以选取的下标。原生配对通过时仅列出其匹配项。
 字节相同的副本可选一个代表路径，不据此断言 Windows 使用了该路径。
 
-另选仅限原生配对的微软时间戳出现明确的 ESS v2 SHA-256 附加引用不匹配，TSA 链满足当前策略。
+另选目录仅限原生配对的微软时间戳出现明确的 ESS v2 SHA-256 附加引用不匹配，TSA 链满足当前策略。
 失去可信时间后允许原签名者链报告过期，该配对仍判失败。原配对和候选都必须有系统 SHA-256
 索引、唯一且匹配的 PE 成员与间接数据、单一顶层 CTL 签名和一个 SHA-256 签名者。
 候选须有不同的目录摘要和签名值，并独立通过严格时间戳、证书链、吊销策略及完整配对验证。
@@ -336,6 +336,31 @@ PowerShell 还可能在该查询失败后回退到直接文件验证。分析器
 （`same_certificate`），否则标为 `same_subject_and_chain_end`。后者不证明公钥相同，也不向
 其他签名传递信任。同级按目录完整 SHA-256、路径升序排列。重新打开文件时应重新验证，勿将
 报告中的路径视为长期授权。
+
+#### 从严格通过的来源中选取一份签名
+
+同一组选项还会报告顶层 `strictSignatureSelection`（C++ 的 `Analysis::strict_signature_selection`）。
+它只引用一份完整证据，不改变 `verification`、退出码或目录报告。核查 Windows 实际选签时仍读取
+`catalogDiscovery.windowsSource.matchingCandidates`，并查看对应候选的 `issues` 和 `verificationResult`。
+
+| `source`（按优先级） | 引用位置 |
+| --- | --- |
+| `windows_catalog` | 严格通过的原生配对，使用 `catalogDiscovery.candidates[candidateIndex]` |
+| `alternative_catalog` | 上述规则选出的其他目录，使用相同下标字段 |
+| `embedded` | 当前文件的 `signatures[signatureIndex].signers[signerIndex]`，可为嵌套签名 |
+| `none` | 无符合条件的证据，查看 `reason`，无下标 |
+
+下标从 0 开始。项目中的嵌套顺序可能与 Windows 不同，跨工具比对应核对
+`certificateSha256` 和 `signatureValueSha256`。选择内嵌签名要求系统发现完整、原生 Catalog
+可唯一归属且没有选出合格目录。仅限上述 ESS v2 失败，或 CTL 自身通过且唯一问题为旧式
+SHA-1 成员绑定。后者还要求原生标签、唯一成员及间接摘要一致，且内嵌签名使用同一张证书。
+SHA-1 配对仍失败。
+
+文件及所有签名须严格通过且无异常。被选中的签名必须独立通过 PE Authenticode SHA-256、
+SHA-256 CMS、证书链、配置的吊销策略和单个 SHA-256 消息印记的 RFC 3161 时间戳验证。
+内嵌 `peImageCheck` 只允许空标志位的普通空链接或逐字节复算匹配的 SHA-256 页表。
+签名值须区别于目录签名，主体 DER 与链末证书须一致，优先相同叶证书。最高优先级有多项时
+不选取。只有 SHA-1 的文件即使主验证通过也不能据此另选。常规模式不提供此字段。
 
 独立目录报告中的 `catalogSize` 和 `catalogSha256` 覆盖整个目录文件。
 `windowsSha256Rank` 和 `windowsSha1Rank` 分别为各索引本次枚举的位置，从 1 开始，
@@ -667,7 +692,7 @@ Incomplete discovery, ambiguous attribution or inconsistent copies yield
 `unavailable`. Other failures outside the policy yield `ineligible`. An
 eligible search with no qualifying pair yields `no_alternative`.
 
-Alternatives require a Microsoft timestamp with a mismatched additional
+Alternative catalogs require a Microsoft timestamp with a mismatched additional
 ESS v2 SHA-256 reference and an accepted TSA chain (`tsaChainAccepted`).
 Expiry after loss of trusted time is allowed as a concurrent finding on the
 failed pair. Both catalogs must have a Windows SHA-256 index entry, one
@@ -685,6 +710,30 @@ chain certificate fingerprint. The same leaf certificate takes priority
 (`same_subject_and_chain_end`) does not establish key continuity.
 Whole-file SHA-256 then path break ties in ascending order. No verdict or
 native observation is changed. Reverify files if reopening them later.
+
+The same options expose a separate top-level `strictSignatureSelection`.
+In priority order, `source` is `windows_catalog` or `alternative_catalog`
+(using `catalogDiscovery.candidates[candidateIndex]`), `embedded` (using
+`signatures[signatureIndex].signers[signerIndex]`), or `none` (no indexes).
+All indexes are zero-based. Nested signature order can differ from Windows.
+Compare `certificateSha256` and `signatureValueSha256` across providers.
+Inspect `windowsSource.matchingCandidates` and the corresponding candidate's
+`issues` and `verificationResult` for the original decision. Primary verification,
+catalog verdicts and exit codes remain unchanged.
+
+Embedded selection requires complete discovery, unambiguous attribution,
+no selected catalog and either the ESS failure above or a trusted CTL with
+only a legacy SHA-1 member binding. In the latter case the observed tag,
+unique member and indirect digest must agree and the embedded leaf must be
+identical. The legacy pair remains invalid. The PE and all signers must pass
+strict verification without diagnostics. The selected signer must independently
+verify the SHA-256 PE digest, SHA-256 CMS, chain, configured revocation policy
+and a single valid RFC 3161 timestamp with a SHA-256 imprint. Embedded
+`peImageCheck` requires empty flags and either an exact empty link or a fully
+recomputed SHA-256 page table. The signature value must differ from the
+catalog's. Subject DER and chain end must match. Identical leaf certificates
+take priority and ties at the highest priority are rejected. SHA-1 alone
+cannot qualify. Regular mode omits the selection.
 
 `windowsSource.observedMemberTag` is present only for a 40- or 64-digit hex
 member tag matching the native SIP provider's indirect digest. The same

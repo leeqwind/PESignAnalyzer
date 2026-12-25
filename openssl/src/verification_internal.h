@@ -52,6 +52,8 @@ void verify_pkcs7(const std::uint8_t* data, std::size_t size,
 
 bool catalog_within_limits(const std::vector<std::uint8_t>& bytes);
 bool catalog_content_valid(const std::uint8_t* data, std::size_t size);
+std::string embedded_pe_image_check(const std::uint8_t* data, std::size_t size,
+                                    const AnalysisContext& options, const std::vector<std::uint8_t>& pe);
 CatalogMembership catalog_membership(const std::uint8_t* data, std::size_t size,
                                      const AnalysisContext& options, const std::vector<std::uint8_t>& pe);
 std::vector<std::uint8_t> compute_pe_page_hashes(const std::vector<std::uint8_t>& pe);
@@ -67,6 +69,7 @@ WindowsSignatureSource windows_signature_source(const std::filesystem::path& fil
 std::string observed_catalog_tag(const wchar_t* tag, const std::uint8_t* digest, std::size_t size);
 void match_windows_source(WindowsSignatureSource& source, const CatalogDiscovery& discovery);
 StrictCatalogSelection select_strict_catalog(const CatalogDiscovery& discovery, const AnalysisContext& options);
+StrictSignatureSelection select_strict_signature(const Analysis& analysis, const AnalysisContext& options);
 bool catalog_content_contains(const std::uint8_t* data, std::size_t size,
     const std::vector<std::uint8_t>& digest);
 

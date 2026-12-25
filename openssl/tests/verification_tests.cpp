@@ -1805,6 +1805,183 @@ int run(int argc, Char** argv) {
                 require(pesign::analyze_bytes(cab, opts).catalog_evidence.value().verification.overall == "invalid",
                         "CAB accepted a malformed subject link");
             }},
+            {"Strict PE selection independently verifies embedded signers and retains the failed native pair", [&] {
+                const auto pe = catalog_pe::sample();
+                const auto digest = image_hash(pe);
+                const auto weak = image_hash(pe, false, EVP_sha1());
+                const Bytes plain{0x30,9,3,1,0,0xa0,4,0xa2,2,0x80,0};
+                auto opts = options(fixtures);
+                opts.strict_timestamps = true;
+                opts.windows_signature_source = true;
+                pesign::detail::AnalysisContext policy(opts);
+                policy.catalog_member_sha256 = digest;
+                policy.catalog_member_sha1 = weak;
+                const auto sign = [&](const Bytes& content) {
+                    auto message = signed_data(content);
+                    signer(message.get(), fixtures.code.get(), fixtures.signer_key.get(), content_bytes(content));
+                    ssl_check(PKCS7_add_certificate(message.get(), fixtures.intermediate.get()) == 1, "issuer");
+                    return message;
+                };
+                const auto nested = [&](const Bytes& data, bool broken = false) {
+                    auto outer = sign(indirect_data(digest));
+                    auto child = sign(data);
+                    attach_timestamp(child.get(), fixtures);
+                    auto* parent = sk_PKCS7_SIGNER_INFO_value(outer->d.sign->signer_info, 0);
+                    unsigned_attribute(parent, "1.3.6.1.4.1.311.2.4.1", der(child.get(), i2d_PKCS7));
+                    if (broken) parent->enc_digest->data[0] ^= 1;
+                    return attach(pe, outer.get());
+                };
+                const auto bytes = nested(catalog_pe::spc(digest, plain));
+                const auto dir = fixtures.directory / "embedded-source";
+                std::filesystem::create_directories(dir);
+                const auto catalog_for = [&](bool legacy, bool failed) {
+                    const auto fields = legacy ?
+                        catalog_pe::attr(spc_oid, indirect_data(weak, NID_sha1)) :
+                        catalog_pe::indirect(digest, catalog_pe::plain());
+                    const auto tag = legacy ? utf16(pesign::detail::hex_bytes(weak) + '\0') : digest;
+                    auto ctl = signed_catalog(fixtures, microsoft_ctl({tag}, !legacy, fields));
+                    attach_timing(ctl.get(), fixtures, failed ? TimingCase::shifted_legacy : TimingCase::valid);
+                    write(dir / "observed.cat", der(ctl.get(), i2d_PKCS7));
+                    auto directory = opts;
+                    directory.windows_signature_source = false;
+                    directory.discover_catalog_evidence = true;
+                    directory.catalog_directories = {dir};
+                    auto actual = pesign::analyze_bytes(bytes, directory);
+                    require(!actual.strict_signature_selection && !actual.catalog_discovery->strict_selection,
+                            "inferred native selection from directory discovery");
+                    auto d = *actual.catalog_discovery;
+                    // Only the database ranks and native provider observation are simulated.
+                    d.source = "windows";
+                    auto& c = d.candidates.at(0);
+                    if (legacy) c.windows_sha1_rank = 1;
+                    else c.windows_sha256_rank = 1;
+                    const auto& observed = c.signatures.at(0).signers.at(0);
+                    auto& source = d.windows_source.emplace();
+                    source.kind = "catalog";
+                    source.signer_sha256 = observed.certificate_sha256;
+                    source.signature_value_sha256 = observed.signature_value_sha256;
+                    source.observed_member_tag = pesign::detail::hex_bytes(legacy ? weak : digest);
+                    pesign::detail::match_windows_source(source, d);
+                    return d;
+                };
+                const auto choose = [&](pesign::Analysis& a) {
+                    auto& d = *a.catalog_discovery;
+                    d.strict_selection = pesign::detail::select_strict_catalog(d, policy);
+                    a.strict_signature_selection = pesign::detail::select_strict_signature(a, policy);
+                    return *a.strict_signature_selection;
+                };
+                auto a = pesign::analyze_bytes(bytes, opts);
+                a.catalog_discovery = catalog_for(false, true);
+                auto picked = choose(a);
+                const auto& d = *a.catalog_discovery;
+                require(picked.source == "embedded" && picked.signature_index == 1 && picked.signer_index == 0 &&
+                        !picked.candidate_index && picked.reason == "same_certificate" &&
+                        d.strict_selection->status == "no_alternative" && d.windows_source->matching_candidates ==
+                        std::vector<std::size_t>{0} && d.candidates[0].verification.timestamp == "invalid" &&
+                        !d.candidates[0].issues.empty() && a.verification.timestamp == "absent" &&
+                        a.signatures.at(1).pe_image_check == "plain" && a.verification.overall == "valid" &&
+                        pesign::to_json(a).find("\"signatureIndex\":1,\"signerIndex\":0") != std::string::npos &&
+                        pesign::to_text(a).find("strictSignatureSelection: ") != std::string::npos,
+                        "lost the native failure or selected a different SignerInfo");
+                const auto reject = [&](auto mutate) {
+                    auto trial = a;
+                    auto& sig = trial.signatures.at(1);
+                    mutate(trial, sig, sig.signers.at(0));
+                    const auto r = choose(trial);
+                    require(r.source == "none" && !r.candidate_index && !r.signature_index && !r.signer_index,
+                            "ineligible embedded evidence selected");
+                };
+                reject([](auto& t, auto&, auto&) { t.catalog_discovery->status = "partial"; });
+                reject([](auto& t, auto&, auto&) { t.catalog_discovery->windows_source->status = "ambiguous"; });
+                reject([](auto& t, auto&, auto&) { t.catalog_discovery->candidates[0].issues.emplace_back(); });
+                reject([](auto& t, auto&, auto&) { t.issues.emplace_back(); });
+                reject([](auto& t, auto&, auto&) { t.authentihash_sha256[0] ^= 1; });
+                reject([](auto&, auto& s, auto&) { s.parent_signer = 2; });
+                reject([](auto&, auto& s, auto&) { s.embedded_digest[0] ^= 1; });
+                reject([](auto&, auto& s, auto&) { s.digest_algorithm.oid = "1.3.14.3.2.26"; });
+                reject([](auto&, auto&, auto& l) { l.digest_algorithm.oid = "1.3.14.3.2.26"; });
+                reject([](auto&, auto&, auto& l) { l.timestamps[0].type = "pkcs9"; });
+                reject([](auto&, auto&, auto& l) { l.timestamps[0].digest_algorithm.oid = "1.3.14.3.2.26"; });
+                reject([](auto&, auto&, auto& l) { l.verification.cms_signature = "invalid"; });
+                reject([](auto&, auto&, auto& l) { l.verification.content_digest = "invalid"; });
+                reject([](auto&, auto&, auto& l) { l.verification.certificate_chain = "untrusted"; });
+                reject([](auto&, auto&, auto& l) { l.verification.timestamp = "absent"; });
+                reject([](auto&, auto&, auto& l) { l.verification.revocation = "unknown"; });
+                reject([](auto&, auto&, auto& l) { l.verification.revocation = "revoked"; });
+                reject([](auto&, auto&, auto& l) { l.verification.chain.back().sha256_thumbprint[0] ^= 1; });
+                reject([](auto&, auto&, auto& l) { l.subject_der_sha256[0] ^= 1; });
+                reject([](auto& t, auto&, auto& l) {
+                    l.signature_value_sha256 = t.catalog_discovery->windows_source->signature_value_sha256;
+                });
+                reject([](auto& t, auto& s, auto&) { t.signatures.push_back(s); });
+                policy.strict_timestamps = false;
+                reject([](auto&, auto&, auto&) {});
+                policy.strict_timestamps = true;
+                auto regular = opts;
+                regular.strict_timestamps = false;
+                const auto ordinary = pesign::analyze_bytes(bytes, regular);
+                require(!ordinary.strict_signature_selection && ordinary.signatures.at(1).pe_image_check.empty() &&
+                        pesign::to_json(ordinary).find("strictSignatureSelection") == std::string::npos,
+                        "regular mode claimed a strict selection");
+
+                const auto check_image = [&](const Bytes& data, const char* check, const char* expected) {
+                    auto trial = pesign::analyze_bytes(nested(data), opts);
+                    trial.catalog_discovery = d;
+                    require(trial.verification.overall == "valid" && trial.signatures.at(1).pe_image_check == check &&
+                            choose(trial).source == expected, "embedded image profile or digest gate");
+                };
+                auto table = catalog_pe::pages(pe);
+                const auto paged = [&](const Bytes& value) {
+                    return catalog_pe::spc(digest, catalog_pe::paged(value, "1.3.6.1.4.1.311.2.3.2", {0}));
+                };
+                check_image(paged(table), "verified_pages", "embedded");
+                table.back() ^= 1;
+                check_image(paged(table), "page_mismatch", "none");
+                table.pop_back();
+                check_image(paged(table), "unsupported", "none");
+                check_image(catalog_pe::spc(digest, catalog_pe::plain()), "unsupported", "none");
+                check_image(indirect_data(weak, NID_sha1), "", "none");
+                auto broken = pesign::analyze_bytes(nested(catalog_pe::spc(digest, plain), true), opts);
+                broken.catalog_discovery = d;
+                require(broken.signatures.at(1).verification.overall == "valid" &&
+                        broken.verification.overall == "invalid" && choose(broken).source == "none",
+                        "valid child masked a broken parent");
+                auto single = sign(catalog_pe::spc(digest, plain));
+                attach_timestamp(single.get(), fixtures);
+                auto top = pesign::analyze_bytes(attach(pe, single.get()), opts);
+                top.catalog_discovery = d;
+                require(choose(top).signature_index == 0 &&
+                        pesign::to_json(top).find("\"signatureIndex\":0,\"signerIndex\":0") != std::string::npos,
+                        "zero based embedded reference omitted");
+                // A different, verified catalog still has priority over a valid embedded signer.
+                auto alternative = signed_catalog(fixtures, microsoft_ctl({digest, Bytes(32, 8)}, true,
+                    catalog_pe::indirect(digest, catalog_pe::plain())));
+                attach_timing(alternative.get(), fixtures, TimingCase::valid);
+                auto explicit_pair = options(fixtures);
+                explicit_pair.strict_timestamps = true;
+                explicit_pair.catalog_evidence = fixtures.directory / "embedded-alternative.cat";
+                write(explicit_pair.catalog_evidence, der(alternative.get(), i2d_PKCS7));
+                auto other = pesign::analyze_bytes(bytes, explicit_pair).catalog_evidence.value();
+                other.windows_sha256_rank = 2;
+                top.catalog_discovery->candidates.push_back(other);
+                require(choose(top).source == "alternative_catalog" && top.strict_signature_selection->candidate_index == 1 &&
+                        !top.strict_signature_selection->signature_index, "embedded displaced eligible alternative");
+                top.catalog_discovery = d;
+                auto& leaf = top.signatures[0].signers[0];
+                leaf.certificate_sha256 = leaf.verification.chain.front().sha256_thumbprint = std::string(64, '1');
+                require(choose(top).reason == "same_subject_and_chain_end", "renewed certificate mislabeled");
+                a.catalog_discovery = catalog_for(true, false);
+                require(choose(a).source == "embedded" && d.strict_selection->status == "ineligible" &&
+                        d.candidates[0].verification.overall == "invalid" &&
+                        d.candidates[0].issues.at(0).code == "catalog_member_legacy_sha1_only",
+                        "legacy tag supplied trust or lost its diagnostic");
+                reject([](auto& t, auto&, auto&) { t.catalog_discovery->windows_source->observed_member_tag.clear(); });
+                top.catalog_discovery = d;
+                require(choose(top).source == "none", "legacy binding allowed a different leaf");
+                a.catalog_discovery = catalog_for(false, false);
+                require(choose(a).source == "windows_catalog" && a.strict_signature_selection->candidate_index == 0 &&
+                        !a.strict_signature_selection->signature_index, "embedded displaced verified Windows pair");
+            }},
             {"Native source correlation preserves invalid timestamps and duplicate catalog paths", [&] {
                 auto opts = options(fixtures);
                 opts.strict_timestamps = true;

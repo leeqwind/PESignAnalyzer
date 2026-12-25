@@ -183,6 +183,7 @@ std::string signature(const Signature& s) {
         + ",\"digestAlgorithm\":" + algorithm(s.digest_algorithm)
         + ",\"status\":" + quote(s.status)
         + ",\"computedDigest\":" + quote(s.computed_digest)
+        + (s.pe_image_check.empty() ? "" : ",\"peImageCheck\":" + quote(s.pe_image_check))
         + (s.catalog_membership ? ",\"catalogMembership\":" + membership(*s.catalog_membership) : "")
         + ",\"embeddedDigest\":" + quote(s.embedded_digest)
         + ",\"certificates\":" + array(s.certificates, certificate)
@@ -260,6 +261,14 @@ static std::string selection_json(const StrictCatalogSelection& s) {
         + "}";
 }
 
+static std::string selection_json(const StrictSignatureSelection& s) {
+    return "{\"source\":" + quote(s.source) + ",\"reason\":" + quote(s.reason)
+        + (s.candidate_index ? ",\"candidateIndex\":" + std::to_string(*s.candidate_index) : "")
+        + (s.signature_index ? ",\"signatureIndex\":" + std::to_string(*s.signature_index) : "")
+        + (s.signer_index ? ",\"signerIndex\":" + std::to_string(*s.signer_index) : "")
+        + "}";
+}
+
 static std::string discovery_json(const CatalogDiscovery& d) {
     return "{\"source\":" + quote(d.source) + ",\"status\":" + quote(d.status)
         + (d.windows_source ? ",\"windowsSource\":" + source_json(*d.windows_source) : "")
@@ -282,6 +291,7 @@ std::string to_json(const Analysis& a) {
         + ",\"catalogFile\":" + quote(a.catalog_file)
         + (a.catalog_evidence ? ",\"catalogEvidence\":" + catalog_json(*a.catalog_evidence) : "")
         + (a.catalog_discovery ? ",\"catalogDiscovery\":" + discovery_json(*a.catalog_discovery) : "")
+        + (a.strict_signature_selection ? ",\"strictSignatureSelection\":" + selection_json(*a.strict_signature_selection) : "")
         + ",\"verification\":" + quote(a.verification.overall)
         + ",\"verificationResult\":" + verification(a.verification)
         + ",\"parseStatus\":" + quote(a.errors.empty() ? "ok" : a.signature_type == "unknown" ? "error" : "partial")
@@ -310,6 +320,7 @@ std::string to_text(const Analysis& a) {
             << "\ncontentType: " << s.content_type
             << "\nstatus: " << s.status << "\ncomputedDigest: " << s.computed_digest
             << "\nversion: " << s.version << '\n';
+        if (!s.pe_image_check.empty()) out << "peImageCheck: " << s.pe_image_check << '\n';
         if (s.content_type != "1.3.6.1.4.1.311.10.1") {
             out << "imageDigestAlgorithm: " << s.digest_algorithm.name
                 << " (" << s.digest_algorithm.oid << ")"
@@ -391,6 +402,8 @@ std::string to_text(const Analysis& a) {
         for (const auto& warning : d.warnings) out << "discovery warning: " << warning << '\n';
         if (d.windows_source) out << "windowsSource: " << source_json(*d.windows_source) << '\n';
         if (d.strict_selection) out << "strictSelection: " << selection_json(*d.strict_selection) << '\n';
+        if (a.strict_signature_selection)
+            out << "strictSignatureSelection: " << selection_json(*a.strict_signature_selection) << '\n';
         for (std::size_t i = 0; i < d.candidates.size(); ++i) {
             out << "candidate[" << i << "]\n";
             print_catalog(d.candidates[i]);

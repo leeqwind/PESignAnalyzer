@@ -214,8 +214,12 @@ bool same_bytes(View a, View b) {
 
 // Accept only the complete serialized SHA-256 page-hash moniker. All
 // wrappers are single-valued, with no trailing data or unparsed extensions.
-View page_table(View image) {
+enum class ImageSource { catalog, embedded };
+View page_table(View image, ImageSource source = ImageSource::catalog) {
     static constexpr std::uint8_t profile[] = {0x03,0x02,0x05,0xa0};
+    static constexpr std::uint8_t empty_flags[] = {0x03,0x01,0x00};
+    const View required = source == ImageSource::catalog ? View{profile, sizeof(profile)}
+                                                        : View{empty_flags, sizeof(empty_flags)};
     static constexpr std::uint8_t class_id[] = {
         0xa6,0xb5,0x86,0xd5,0xb4,0xa1,0x24,0x66,0xae,0x05,0xa2,0x17,0xda,0x8e,0x60,0xd6};
     const auto single = [](View data, unsigned tag, Element& out) {
@@ -224,7 +228,7 @@ View page_table(View image) {
     };
     Element pe, flags, link, moniker, cls, serialized, objects, attr, type, values, table;
     if (!single(image, 0x30, pe) || !pair_fields(pe.body, flags, link) ||
-        !same_bytes(flags.encoded, {profile, sizeof(profile)}) || link.tag != 0xa0 ||
+        !same_bytes(flags.encoded, required) || link.tag != 0xa0 ||
         !single(link.body, 0xa1, moniker) || !pair_fields(moniker.body, cls, serialized) ||
         cls.tag != 4 || !same_bytes(cls.body, {class_id, sizeof(class_id)}) || serialized.tag != 4 ||
         !single(serialized.body, 0x31, objects) || !single(objects.body, 0x30, attr) ||
@@ -239,11 +243,11 @@ bool plain_image(View image) {
     return same_bytes(image, {plain, sizeof(plain)});
 }
 
-bool verified_table(MemberProbe& probe, View table) {
-    auto& expected = probe.options.pe_page_hashes;
+bool verified_table(const AnalysisContext& options, const std::vector<std::uint8_t>& pe, View table) {
+    auto& expected = options.pe_page_hashes;
     if (!expected) {
         try {
-            expected = compute_pe_page_hashes(probe.pe);
+            expected = compute_pe_page_hashes(pe);
         } catch (const ParseError&) {
             expected.emplace(); // Fail closed, including on subsequent candidates.
         }
@@ -268,7 +272,7 @@ void check_duplicate(MemberProbe& probe, const PeMemberLayout& entry) {
     if (!table.data) return;
     ++check.supported_images;
     ++check.page_hash_entries;
-    if (verified_table(probe, table)) ++check.verified_page_hash_entries;
+    if (verified_table(probe.options, probe.pe, table)) ++check.verified_page_hash_entries;
 }
 
 // CAT_NAMEVALUE has a BMPString key and a terminated UTF-16LE value here.
@@ -381,11 +385,37 @@ void check_pe_trust_pair(MemberProbe& probe, const PeMemberLayout& current) {
     }
 }
 
-// Require a unique SpcIndirectDataContent in the same CTL entry as the tag.
-View indirect_member(View attributes, CatalogMemberKind kind, bool sha256, PeMemberLayout* layout = nullptr) {
+View indirect_data(View encoded, CatalogMemberKind kind, bool sha256, PeMemberLayout* layout) {
     const auto subject_oid = kind == CatalogMemberKind::pe ? "1.3.6.1.4.1.311.2.1.15" :
                              kind == CatalogMemberKind::cab ? "1.3.6.1.4.1.311.2.1.28" : "1.3.6.1.4.1.311.2.1.25";
     const unsigned subject_tag = kind == CatalogMemberKind::pe ? 0x30 : kind == CatalogMemberKind::cab ? 0xa1 : 0xa2;
+    std::size_t offset = 0;
+    Element indirect, subject, info, image_type, image, algorithm, hash;
+    if (!next(encoded, offset, indirect) || offset != encoded.size ||
+        indirect.tag != 0x30 || !pair_fields(indirect.body, subject, info) ||
+        subject.tag != 0x30 || !pair_fields(subject.body, image_type, image) ||
+        oid(image_type) != subject_oid || image.tag != subject_tag ||
+        info.tag != 0x30 || !pair_fields(info.body, algorithm, hash) ||
+        algorithm.tag != 0x30 || hash.tag != 4 || hash.body.size != (sha256 ? 32u : 20u)) return {};
+    if (kind == CatalogMemberKind::cab) {
+        // The CAB SpcLink is a serialized moniker, not a PE image or flat-file link.
+        Element class_id, serialized;
+        if (!pair_fields(image.body, class_id, serialized) || class_id.tag != 4 ||
+            class_id.body.size != 16 || serialized.tag != 4 || !serialized.body.size) return {};
+    }
+    Element hash_oid;
+    offset = 0;
+    if (!next(algorithm.body, offset, hash_oid) || oid(hash_oid) != (sha256 ? sha256_oid : "1.3.14.3.2.26") ||
+        !absent_or_null(algorithm.body, offset)) return {};
+    if (layout) {
+        layout->image = image.encoded;
+        layout->digest_info = info.encoded;
+    }
+    return hash.body;
+}
+
+// Require a unique SpcIndirectDataContent in the same CTL entry as the tag.
+View indirect_member(View attributes, CatalogMemberKind kind, bool sha256, PeMemberLayout* layout = nullptr) {
     std::size_t pos = 0, count = 0;
     View digest, previous;
     bool os_attr = false, ambiguous = false;
@@ -436,29 +466,9 @@ View indirect_member(View attributes, CatalogMemberKind kind, bool sha256, PeMem
             }
             continue;
         }
-        std::size_t offset = 0;
-        Element indirect, subject, info, image_type, image, algorithm, hash;
-        if (digest.data || !next(values.body, offset, indirect) || offset != values.body.size ||
-            indirect.tag != 0x30 || !pair_fields(indirect.body, subject, info) ||
-            subject.tag != 0x30 || !pair_fields(subject.body, image_type, image) ||
-            oid(image_type) != subject_oid || image.tag != subject_tag ||
-            info.tag != 0x30 || !pair_fields(info.body, algorithm, hash) ||
-            algorithm.tag != 0x30 || hash.tag != 4 || hash.body.size != (sha256 ? 32u : 20u)) return {};
-        if (kind == CatalogMemberKind::cab) {
-            // The CAB SpcLink is a serialized moniker, not a PE image or flat-file link.
-            Element class_id, serialized;
-            if (!pair_fields(image.body, class_id, serialized) || class_id.tag != 4 ||
-                class_id.body.size != 16 || serialized.tag != 4 || !serialized.body.size) return {};
-        }
-        Element hash_oid;
-        offset = 0;
-        if (!next(algorithm.body, offset, hash_oid) || oid(hash_oid) != (sha256 ? sha256_oid : "1.3.14.3.2.26") ||
-            !absent_or_null(algorithm.body, offset)) return {};
-        if (layout) {
-            layout->image = image.encoded;
-            layout->digest_info = info.encoded;
-        }
-        digest = hash.body;
+        if (digest.data) return {};
+        digest = indirect_data(values.body, kind, sha256, layout);
+        if (!digest.data) return {};
     }
     if (layout && (ambiguous || (os_attr && layout->name != MemberName::file))) {
         layout->name = MemberName::unknown;
@@ -622,6 +632,22 @@ bool catalog_within_limits(const std::vector<std::uint8_t>& bytes) {
            (ctl.tag == 0x30 || ctl.tag == 4) && bytes.size() - ctl.encoded.size <= max_table_bytes;
 }
 
+std::string embedded_pe_image_check(const std::uint8_t* data, std::size_t size,
+                                    const AnalysisContext& options, const std::vector<std::uint8_t>& pe) {
+    PeMemberLayout layout;
+    const auto digest = indirect_data({data, size}, CatalogMemberKind::pe, true, &layout);
+    if (!digest.data) return "unsupported";
+    const auto& measured = options.digest(pe, sha256_oid);
+    if (!same_bytes(digest, {measured.data(), measured.size()})) return "digest_mismatch";
+    // The embedded SIP profile uses an empty flags BIT STRING. Do not
+    // accept that encoding as a catalog member or ignore an unknown link.
+    static constexpr std::uint8_t plain[] = {0x30,0x09,0x03,0x01,0x00,0xa0,0x04,0xa2,0x02,0x80,0x00};
+    if (same_bytes(layout.image, {plain, sizeof(plain)})) return "plain";
+    const auto table = page_table(layout.image, ImageSource::embedded);
+    if (!table.data) return "unsupported";
+    return verified_table(options, pe, table) ? "verified_pages" : "page_mismatch";
+}
+
 bool catalog_content_valid(const std::uint8_t* data, std::size_t size) {
     return visit_members({data, size}, [](const std::uint8_t*, std::size_t) {});
 }
@@ -657,7 +683,7 @@ CatalogMembership catalog_membership(const std::uint8_t* data, std::size_t size,
         const auto image = probe.first_layout.image;
         if (plain_image(image)) result.pe_image_check = "plain";
         else if (const auto table = page_table(image); table.data)
-            result.pe_image_check = verified_table(probe, table) ? "verified_pages" : "page_mismatch";
+            result.pe_image_check = verified_table(options, pe, table) ? "verified_pages" : "page_mismatch";
         else result.pe_image_check = "unsupported";
     }
     return result;
@@ -845,7 +871,10 @@ void collect_evidence(const std::vector<std::uint8_t>& bytes, const std::filesys
     if (discovery.status.empty()) discovery.status = paths.empty() ? "no_match" : "complete";
     if (discovery.windows_source) {
         match_windows_source(*discovery.windows_source, discovery);
-        if (options.strict_timestamps) discovery.strict_selection = select_strict_catalog(discovery, options);
+        if (options.strict_timestamps) {
+            discovery.strict_selection = select_strict_catalog(discovery, options);
+            result.strict_signature_selection = select_strict_signature(result, options);
+        }
     }
 }
 } // namespace

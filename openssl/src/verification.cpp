@@ -791,6 +791,10 @@ void verify_decoded(PKCS7* p7, std::size_t index, const std::vector<std::uint8_t
     }
     Verification image;
     image.content_digest = has_content ? content_verification(p7, signature, encoded, pe, options, catalog, image) : "error";
+    const bool inspect_pe = !catalog && options.subject == "pe" && options.strict_timestamps &&
+                            options.windows_signature_source && signature.content_type == spc_oid;
+    if (inspect_pe && image.content_digest == "valid" && signature.digest_algorithm.oid == sha256_oid)
+        signature.pe_image_check = embedded_pe_image_check(encoded.data, encoded.size, options, pe);
     if (!catalog && options.subject == "script" && image.content_digest == "valid" &&
         (options.format.legacy_only || signature.computed_digest !=
             hex_bytes(options.digest(pe, signature.digest_algorithm.oid)))) {
@@ -816,7 +820,7 @@ void verify_decoded(PKCS7* p7, std::size_t index, const std::vector<std::uint8_t
         const ASN1_OBJECT* content_type = p7->d.sign->contents ? p7->d.sign->contents->type : nullptr;
         if (has_content && verify_signer(signer, certificate, content, content_type, false, verification))
             verification.cms_signature = "valid";
-        if (signature.catalog_membership && verification.cms_signature == "valid") {
+        if ((signature.catalog_membership || inspect_pe) && verification.cms_signature == "valid") {
             const auto value = bytes(signer->enc_digest);
             formats::Hash hash(EVP_sha256());
             hash.update(value.data, value.size);

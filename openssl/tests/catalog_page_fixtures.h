@@ -32,11 +32,12 @@ inline Bytes plain() {
     return {0x30,0x0a,0x03,0x02,0x05,0xa0,0xa0,0x04,0xa2,0x02,0x80,0x00};
 }
 
-inline Bytes paged(const Bytes& table, const char* type = "1.3.6.1.4.1.311.2.3.2") {
+inline Bytes paged(const Bytes& table, const char* type = "1.3.6.1.4.1.311.2.3.2",
+                   const Bytes& flags = {5,0xa0}) {
     const auto data = tlv(0x30, concat(oid(type), tlv(0x31, tlv(4, table))));
     const auto cls = tlv(4, {0xa6,0xb5,0x86,0xd5,0xb4,0xa1,0x24,0x66,0xae,0x05,0xa2,0x17,0xda,0x8e,0x60,0xd6});
     const auto link = tlv(0xa1, concat(cls, tlv(4, tlv(0x31, data))));
-    return tlv(0x30, concat(tlv(3, {5,0xa0}), tlv(0xa0, link)));
+    return tlv(0x30, concat(tlv(3, flags), tlv(0xa0, link)));
 }
 
 inline Bytes attr(const char* name, const Bytes& data) {
@@ -63,11 +64,14 @@ inline Bytes extension(const std::string& name, const std::string& text, const B
     return tlv(0x30, concat(oid("1.3.6.1.4.1.311.12.2.1"), tlv(4, name_value(name, text, flags))));
 }
 
-inline Bytes indirect(const Bytes& digest, const Bytes& image, const char* subject = "1.3.6.1.4.1.311.2.1.15") {
+inline Bytes spc(const Bytes& digest, const Bytes& image, const char* subject = "1.3.6.1.4.1.311.2.1.15") {
     const auto algorithm = tlv(0x30, concat(oid("2.16.840.1.101.3.4.2.1"), {5,0}));
-    const auto data = tlv(0x30, concat(tlv(0x30, concat(oid(subject), image)),
-                                      tlv(0x30, concat(algorithm, tlv(4, digest)))));
-    return attr("1.3.6.1.4.1.311.2.1.4", data);
+    return tlv(0x30, concat(tlv(0x30, concat(oid(subject), image)),
+                            tlv(0x30, concat(algorithm, tlv(4, digest)))));
+}
+
+inline Bytes indirect(const Bytes& digest, const Bytes& image, const char* subject = "1.3.6.1.4.1.311.2.1.15") {
+    return attr("1.3.6.1.4.1.311.2.1.4", spc(digest, image, subject));
 }
 
 inline Bytes attributes(std::vector<Bytes> fields) {
