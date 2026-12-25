@@ -57,8 +57,11 @@ void summarize(Analysis& result, bool verify) {
             result.issues.push_back(entry);
         };
         const auto& image = signature.verification.content_digest;
-        if (image == "invalid") issue("image_digest_mismatch", image);
-        else if (image != "valid") issue("signature_verification_incomplete", image);
+        // The independent catalog gate reports malformed CTLs separately.
+        if (!signature.catalog_membership) {
+            if (image == "invalid") issue("image_digest_mismatch", image);
+            else if (image != "valid") issue("signature_verification_incomplete", image);
+        }
         bool intact = false;
         bool signer_invalid = signature.signers.empty(), signer_indeterminate = false;
         if (signature.signers.empty()) {

@@ -71,8 +71,13 @@ std::vector<std::vector<std::uint8_t>> candidate_digests(const std::vector<std::
     for (const auto& oid : algorithms) digests.push_back(context.digests.at(oid));
     return digests;
 }
-bool visit_members(View encoded, const pesign_catalog::VisitMember& visit,
-                   View target = {}, CatalogMemberKind kind = CatalogMemberKind::pe);
+struct MemberProbe {
+    const AnalysisContext& options;
+    CatalogMembership result;
+    View first;
+    bool identical = true;
+};
+bool visit_members(View encoded, const pesign_catalog::VisitMember& visit, MemberProbe* probe = nullptr);
 
 bool read_members(const std::vector<std::uint8_t>& catalog, const pesign_catalog::VisitMember& visit) {
     if (catalog.empty()) return false;
@@ -224,21 +229,37 @@ View indirect_member(View attributes, CatalogMemberKind kind, bool sha256) {
 }
 
 // A Microsoft v1 PE member can use a NUL-terminated UTF-16LE SHA-1 tag.
-View legacy_pe_member(View tag, View attributes) {
-    if (tag.size != 82 || tag.data[80] || tag.data[81]) return {};
-    const auto digest = indirect_member(attributes, CatalogMemberKind::pe, false);
-    if (!digest.data) return {};
+bool legacy_tag_matches(View tag, View digest) {
+    if (tag.size != 82 || tag.data[80] || tag.data[81] || digest.size != 20) return false;
     constexpr char hex[] = "0123456789ABCDEF";
     for (std::size_t i = 0; i < 40; ++i) {
         const auto nibble = (digest.data[i / 2] >> (i % 2 ? 0 : 4)) & 15;
         const auto c = tag.data[2 * i];
         if (tag.data[2 * i + 1] || (c != hex[nibble] &&
-            !(c >= 'a' && c <= 'f' && c - 'a' + 'A' == hex[nibble]))) return {};
+            !(c >= 'a' && c <= 'f' && c - 'a' + 'A' == hex[nibble]))) return false;
     }
-    return digest;
+    return true;
 }
 
-bool visit_members(View encoded, const pesign_catalog::VisitMember& visit, View target, CatalogMemberKind kind) {
+void probe_member(MemberProbe& probe, View encoded, View tag, View attributes, bool legacy) {
+    const auto& target = legacy ? probe.options.catalog_member_sha1 : probe.options.catalog_member_sha256;
+    if (legacy) {
+        if (!legacy_tag_matches(tag, {target.data(), target.size()})) return;
+    } else if (target.size() != 32 || tag.size != 32 || !std::equal(target.begin(), target.end(), tag.data)) {
+        return;
+    }
+    // Count identifiers even when their own attributes disagree. Never pair
+    // one entry's identifier with another entry's indirect data.
+    auto& result = probe.result;
+    if (++result.identifiers == 1) probe.first = encoded;
+    else if (probe.first.size != encoded.size ||
+             !std::equal(encoded.data, encoded.data + encoded.size, probe.first.data)) probe.identical = false;
+    const auto hash = indirect_member(attributes, probe.options.catalog_member_kind, !legacy);
+    if (hash.size == target.size() && std::equal(target.begin(), target.end(), hash.data))
+        ++result.matching_indirect_data;
+}
+
+bool visit_members(View encoded, const pesign_catalog::VisitMember& visit, MemberProbe* probe) {
     if (!encoded.data || !encoded.size) return false;
     Element root, field;
     std::size_t cursor = 0;
@@ -267,11 +288,13 @@ bool visit_members(View encoded, const pesign_catalog::VisitMember& visit, View 
     std::size_t algorithm_cursor = 0;
     if (!next(field.body, algorithm_cursor, algorithm_oid)) return false;
     const auto algorithm = oid(algorithm_oid);
-    if (target.size == 32 && (!microsoft_list || algorithm != "1.3.6.1.4.1.311.12.1.3" ||
-                        !absent_or_null(field.body, algorithm_cursor))) return false;
-    const bool legacy_tags = microsoft_list && algorithm == "1.3.6.1.4.1.311.12.1.2" &&
-                             absent_or_null(field.body, algorithm_cursor);
-    if (target.size == 20 && (!legacy_tags || kind != CatalogMemberKind::pe)) return false;
+    const bool microsoft = microsoft_list && absent_or_null(field.body, algorithm_cursor);
+    const bool legacy_tags = microsoft && algorithm == "1.3.6.1.4.1.311.12.1.2";
+    if (probe) {
+        if (microsoft && algorithm == "1.3.6.1.4.1.311.12.1.3") probe->result.algorithm = "SHA-256";
+        else if (legacy_tags && probe->options.catalog_member_kind == CatalogMemberKind::pe &&
+                 probe->options.catalog_member_sha1.size() == 20) probe->result.algorithm = "SHA-1";
+    }
     // Microsoft catalogs use catalog-list-member algorithms, rather than a
     // hash OID. Their entries may mix SHA-1 and SHA-256 subject identifiers.
     const bool catalog_algorithm = algorithm == "1.3.6.1.4.1.311.12.1.2" ||
@@ -296,21 +319,14 @@ bool visit_members(View encoded, const pesign_catalog::VisitMember& visit, View 
             (!next(entry.body, entry_cursor, attributes) || attributes.tag != 0x31 ||
              entry_cursor != entry.body.size)) return false;
         const auto size = identifier.body.size;
-        if (target.size == 20) {
-            const auto hash = legacy_pe_member(identifier.body, attributes.body);
-            if (hash.data && std::equal(target.data, target.data + 20, hash.data)) visit(hash.data, hash.size);
-            continue;
-        }
-        if (target.size == 32) {
-            if (size != target.size || !std::equal(target.data, target.data + size, identifier.body.data)) continue;
-            const auto hash = indirect_member(attributes.body, kind, true);
-            if (!hash.data || hash.size != size || !std::equal(target.data, target.data + size, hash.data)) return false;
-            visit(hash.data, size);
+        if (probe) {
+            if (!probe->result.algorithm.empty())
+                probe_member(*probe, entry.encoded, identifier.body, attributes.body, legacy_tags);
             continue;
         }
         if (size == 82 && legacy_tags) {
-            const auto hash = legacy_pe_member(identifier.body, attributes.body);
-            if (hash.data) visit(hash.data, hash.size);
+            const auto hash = indirect_member(attributes.body, CatalogMemberKind::pe, false);
+            if (legacy_tag_matches(identifier.body, hash)) visit(hash.data, hash.size);
             continue;
         }
         if (size != 20 && size != 32 && size != 48 && size != 64) continue;
@@ -351,12 +367,18 @@ bool catalog_content_valid(const std::uint8_t* data, std::size_t size) {
     return visit_members({data, size}, [](const std::uint8_t*, std::size_t) {});
 }
 
-std::size_t catalog_member_matches(const std::uint8_t* data, std::size_t size,
-                                   const std::vector<std::uint8_t>& digest, CatalogMemberKind kind) {
-    if (digest.size() != 32 && digest.size() != 20) return 0;
-    std::size_t matches = 0;
-    return visit_members({data, size}, [&](const std::uint8_t*, std::size_t) { ++matches; },
-                         {digest.data(), digest.size()}, kind) ? matches : 0;
+CatalogMembership catalog_membership(const std::uint8_t* data, std::size_t size,
+                                     const AnalysisContext& options) {
+    MemberProbe probe{options, {}, {}};
+    auto& result = probe.result;
+    if (!visit_members({data, size}, {}, &probe)) result.status = "malformed_ctl";
+    else if (result.algorithm.empty()) result.status = "unsupported_profile";
+    else if (!result.identifiers) result.status = "missing";
+    else if (result.identifiers > 1)
+        result.status = probe.identical ? "duplicate_identical" : "duplicate_conflicting";
+    else if (!result.matching_indirect_data) result.status = "indirect_mismatch";
+    else result.status = result.algorithm == "SHA-256" ? "verified" : "legacy_sha1_only";
+    return result;
 }
 
 bool catalog_content_contains(const std::uint8_t* data, std::size_t size,
@@ -390,6 +412,52 @@ void prepare_catalog_member(const std::vector<std::uint8_t>& bytes, AnalysisCont
     }
 }
 
+// This additional gate can only veto the result. Preserve every failure
+// (including parser limits and secondary signer failures) from summarize().
+void require_membership(Analysis& catalog) {
+    for (std::size_t i = 0; i < catalog.signatures.size(); ++i) {
+        auto& signature = catalog.signatures[i];
+        if (!signature.catalog_membership) {
+            catalog.verification.overall = "invalid";
+            continue;
+        }
+        const auto& member = *signature.catalog_membership;
+        if (member.status == "verified") continue;
+        Issue issue;
+        issue.signature_index = static_cast<int>(i);
+        issue.code = "catalog_member_" + member.status;
+        issue.status = "invalid";
+        if (member.status == "legacy_sha1_only") {
+            issue.status = "unsupported";
+            issue.reason = "Legacy v1 PE SHA-1 member matches (diagnostic only, SHA-256 binding required)";
+        } else if (member.status == "duplicate_identical" || member.status == "duplicate_conflicting") {
+            issue.status = "error";
+            issue.reason = "Duplicate " + member.algorithm + " catalog member entries: " +
+                std::to_string(member.identifiers) + (member.status == "duplicate_identical" ?
+                    " (identical DER)" : " (different DER)");
+        } else if (member.status == "indirect_mismatch") {
+            issue.reason = "Catalog identifier found without unique matching typed indirect data in the same entry";
+        } else if (member.status == "unsupported_profile") {
+            issue.reason = "Unsupported catalog member profile";
+        } else if (member.status == "malformed_ctl") {
+            issue.reason = "Malformed catalog member list";
+        } else {
+            issue.reason = "Catalog lacks a matching member identifier";
+        }
+        const auto reject = [&](Verification& v) {
+            v.content_digest = issue.status;
+            v.overall = "invalid";
+            v.details.insert(v.details.begin(), issue.reason);
+        };
+        for (auto& signer : signature.signers) reject(signer.verification);
+        reject(signature.verification);
+        if (signature.status == "valid") signature.status = issue.status == "unsupported" ? "unsupported" : "invalid";
+        if (i == 0) reject(catalog.verification);
+        catalog.verification.overall = "invalid";
+        catalog.issues.push_back(std::move(issue));
+    }
+}
+
 CatalogEvidence compare_catalog(const std::vector<std::uint8_t>& bytes, const AnalysisContext& options,
                                 const std::filesystem::path& path) {
     CatalogEvidence evidence;
@@ -409,7 +477,10 @@ CatalogEvidence compare_catalog(const std::vector<std::uint8_t>& bytes, const An
         catalog.errors.push_back(error.what());
     }
     summarize(catalog, true);
-    if (catalog.verification.content_digest == "unsupported")
+    evidence.catalog_verification = catalog.verification.overall;
+    require_membership(catalog);
+    if (!catalog.signatures.empty() && catalog.signatures.front().catalog_membership &&
+        catalog.signatures.front().catalog_membership->status == "legacy_sha1_only")
         evidence.legacy_member_sha1 = hex_bytes(options.catalog_member_sha1);
     evidence.verification = std::move(catalog.verification);
     evidence.signatures = std::move(catalog.signatures);

@@ -135,6 +135,13 @@ std::string signer(const Signer& s) {
         + ",\"verification\":" + verification(s.verification) + "}";
 }
 
+std::string membership(const CatalogMembership& m) {
+    return "{\"status\":" + quote(m.status)
+        + ",\"algorithm\":" + quote(m.algorithm)
+        + ",\"identifiers\":" + std::to_string(m.identifiers)
+        + ",\"matchingIndirectData\":" + std::to_string(m.matching_indirect_data) + "}";
+}
+
 std::string signature(const Signature& s) {
     return "{\"certificateRecord\":" + std::to_string(s.certificate_record)
         + ",\"parentSignature\":" + std::to_string(s.parent_signature)
@@ -144,6 +151,7 @@ std::string signature(const Signature& s) {
         + ",\"digestAlgorithm\":" + algorithm(s.digest_algorithm)
         + ",\"status\":" + quote(s.status)
         + ",\"computedDigest\":" + quote(s.computed_digest)
+        + (s.catalog_membership ? ",\"catalogMembership\":" + membership(*s.catalog_membership) : "")
         + ",\"embeddedDigest\":" + quote(s.embedded_digest)
         + ",\"certificates\":" + array(s.certificates, certificate)
         + ",\"signers\":" + array(s.signers, signer)
@@ -190,6 +198,7 @@ void certificate_text(std::ostringstream& out, const Certificate& c, const char*
 static std::string catalog_json(const CatalogEvidence& c) {
     return "{\"file\":" + quote(c.file) + ",\"digestKind\":" + quote(c.digest_kind)
         + ",\"memberSha256\":" + quote(c.member_sha256)
+        + ",\"catalogVerification\":" + quote(c.catalog_verification)
         + (c.legacy_member_sha1.empty() ? "" : ",\"legacyMemberSha1\":" + quote(c.legacy_member_sha1))
         + ",\"verification\":" + quote(c.verification.overall)
         + ",\"verificationResult\":" + verification(c.verification)
@@ -306,7 +315,11 @@ std::string to_text(const Analysis& a) {
     const auto print_catalog = [&](const CatalogEvidence& c) {
         out << "\n[Independent catalog evidence]\nfile: " << c.file
             << "\ndigestKind: " << c.digest_kind << "\nmemberSha256: " << c.member_sha256
+            << "\ncatalogVerification: " << c.catalog_verification
             << "\nverification: " << c.verification.overall << '\n';
+        for (std::size_t i = 0; i < c.signatures.size(); ++i)
+            if (c.signatures[i].catalog_membership)
+                out << "signature[" << i << "].catalogMembership: " << membership(*c.signatures[i].catalog_membership) << '\n';
         if (!c.legacy_member_sha1.empty()) out << "legacyMemberSha1: " << c.legacy_member_sha1 << '\n';
         for (const auto& item : c.issues) out << "catalog issue: " << issue(item) << '\n';
         for (const auto& warning : c.warnings) out << "catalog warning: " << warning << '\n';

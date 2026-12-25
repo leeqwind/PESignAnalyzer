@@ -694,22 +694,12 @@ std::string content_verification(PKCS7* p7, Signature& signature, Bytes encoded,
     if (catalog) {
         if (signature.content_type != ctl_oid) { detail(output, "Catalog content type is not Microsoft CTL"); return "invalid"; }
         if (!options.catalog_evidence.empty() || options.discover_catalog_evidence) {
-            signature.computed_digest = hex_bytes(options.catalog_member_sha256);
-            const auto matches = catalog_member_matches(encoded.data, encoded.size, options.catalog_member_sha256,
-                                                        options.catalog_member_kind);
-            if (matches == 1) return "valid";
-            if (matches > 1) {
-                detail(output, "Duplicate SHA-256 catalog member entries: " + std::to_string(matches));
-                return "error";
-            }
-            if (catalog_member_matches(encoded.data, encoded.size, options.catalog_member_sha1,
-                                       options.catalog_member_kind) == 1) {
-                signature.computed_digest = hex_bytes(options.catalog_member_sha1);
-                detail(output, "Legacy v1 PE SHA-1 member matches (diagnostic only, SHA-256 binding required)");
-                return "unsupported";
-            }
-            detail(output, "Catalog lacks a unique SHA-256 member with matching subject and indirect digest");
-            return "invalid";
+            // Verify the signed CTL just as for a standalone catalog. Apply
+            // membership only after all signers and nested signatures are summarized.
+            signature.catalog_membership = catalog_membership(encoded.data, encoded.size, options);
+            signature.computed_digest = hex_bytes(signature.catalog_membership->algorithm == "SHA-1" ?
+                options.catalog_member_sha1 : options.catalog_member_sha256);
+            return signature.catalog_membership->status == "malformed_ctl" ? "invalid" : "valid";
         }
         static constexpr const char* algorithms[] = {"2.16.840.1.101.3.4.2.1", "1.3.14.3.2.26",
             "2.16.840.1.101.3.4.2.2", "2.16.840.1.101.3.4.2.3"};

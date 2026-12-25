@@ -118,6 +118,14 @@ struct Signer {
     std::string certificate_sha256;
 };
 
+// Per signed CTL. Identifier hits alone never establish membership or trust.
+struct CatalogMembership {
+    std::string status = "not_checked";
+    std::string algorithm;
+    std::size_t identifiers = 0;
+    std::size_t matching_indirect_data = 0;
+};
+
 struct Signature {
     std::size_t certificate_record = 0;
     int parent_signature = -1; // Index in Analysis::signatures; -1 for top level.
@@ -131,6 +139,7 @@ struct Signature {
     Verification verification;
     std::string computed_digest;
     std::string status = "not_checked"; // Content integrity, independent of trust.
+    std::optional<CatalogMembership> catalog_membership; // Independent evidence only.
 };
 
 struct CertificateRecord {
@@ -163,6 +172,7 @@ struct CatalogEvidence {
     std::vector<std::string> warnings;
     std::vector<std::string> errors;
     std::string legacy_member_sha1; // Validated v1 reference, diagnostic only.
+    std::string catalog_verification = "not_performed"; // Signed CTL alone, before the member requirement.
 };
 
 struct CatalogDiscovery {

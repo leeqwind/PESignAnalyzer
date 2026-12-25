@@ -89,11 +89,17 @@ const EVP_MD* digest(int nid) {
     }
 }
 
-bool matches(const EVP_MD* md, const Buffer& data, Bytes expected) {
+bool matches(const EVP_MD* md, const Buffer& data, Bytes expected, std::string* comparison) {
     unsigned char hash[EVP_MAX_MD_SIZE];
     unsigned int n = 0;
     require(EVP_Digest(data.data(), data.size(), hash, &n, md, nullptr) == 1);
-    return equal({hash, n}, expected);
+    const bool same = equal({hash, n}, expected);
+    if (!same && comparison) {
+        *comparison = std::string(" (") + EVP_MD_get0_name(md) +
+            ", signed=" + hex_bytes({expected.data, expected.data + expected.size}) +
+            ", attachedDER=" + hex_bytes({hash, hash + n}) + ")";
+    }
+    return same;
 }
 
 // CMS_get1_certs exposes X.509 public-key certificates only. Walk the actual
@@ -173,10 +179,16 @@ void check_validity(Reader span, const ASN1_GENERALIZEDTIME* generated, std::vec
         [](unsigned char c) { return c != '0'; });
     if (ASN1_TIME_compare(start.get(), end.get()) != -1 || after_start == -2 || before_end == -2)
         failures.emplace_back("Invalid timing certificate validity interval");
-    else if (after_start < 0)
-        failures.emplace_back("Timestamp outside timing certificate validity (genTime before notBefore)");
-    else if (before_end > 0 || (before_end == 0 && fraction))
-        failures.emplace_back("Timestamp outside timing certificate validity (genTime after notAfter)");
+    else if (after_start < 0 || before_end > 0 || (before_end == 0 && fraction)) {
+        const auto utc = [](const ASN1_TIME* t) {
+            const int n = ASN1_STRING_length(t);
+            return n > 0 && n <= 64 ?
+                std::string(reinterpret_cast<const char*>(ASN1_STRING_get0_data(t)), n) : std::string("unavailable");
+        };
+        failures.emplace_back(std::string("Timestamp outside timing certificate validity (genTime ") +
+            (after_start < 0 ? "before notBefore)" : "after notAfter)") +
+            " genTime=" + utc(generated) + ", notBefore=" + utc(start.get()) + ", notAfter=" + utc(end.get()));
+    }
 }
 
 // Only timing measurements are supported. This is NOT an attribute authority
@@ -272,6 +284,7 @@ struct Projection {
     Buffer encoded;
     int count = 0;
     bool matched = false;
+    std::string comparison; // Only meaningful for a single additional reference.
 };
 
 Projection project(Bytes attribute, bool v1, const Buffer& ac, const Identity& identity,
@@ -288,7 +301,7 @@ Projection project(Bytes attribute, bool v1, const Buffer& ac, const Identity& i
         const auto* md = v1 ? EVP_sha1() : reference_digest(id);
         const auto hash = id.take(4).content;
         require(hash.size == static_cast<std::size_t>(EVP_MD_get_size(md)), "Invalid ESS certificate digest length");
-        if (result.count == 1 || !matches(md, ac, hash)) {
+        if (result.count == 1 || !matches(md, ac, hash, result.count == 2 ? &result.comparison : nullptr)) {
             retained.insert(retained.end(), field.encoded.data, field.encoded.data + field.encoded.size);
             continue;
         }
@@ -329,7 +342,8 @@ bool resolve_timing_references(Bytes token, TS_TST_INFO* info, X509* tsa, X509* 
                 failures.emplace_back("ESS v1 SHA-1 digest matches the attached timing attribute certificate. "
                                       "SHA-2 ESSCertIDv2 binding is required for timing metadata.");
             else if (legacy.count == 2)
-                failures.emplace_back("ESS v1 SHA-1 digest mismatch with the attached timing attribute certificate");
+                failures.emplace_back("ESS v1 SHA-1 digest mismatch with the attached timing attribute certificate" +
+                                      legacy.comparison);
             else
                 failures.emplace_back("ESS v1: Multiple additional references could not all be resolved");
             return false;
@@ -339,8 +353,10 @@ bool resolve_timing_references(Bytes token, TS_TST_INFO* info, X509* tsa, X509* 
         if (!strong.matched) {
             if (strong.count == 1)
                 failures.emplace_back("Missing SHA-2 ESSCertIDv2 binding for timing metadata");
+            else if (strong.count == 2)
+                failures.emplace_back("Timing certificate ESS digest mismatch" + strong.comparison);
             else
-                failures.emplace_back("Timing certificate ESS digest mismatch");
+                failures.emplace_back("ESS v2: Multiple additional references could not all be resolved");
         }
         if (!failures.empty()) return false;
 

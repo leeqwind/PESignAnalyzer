@@ -960,10 +960,12 @@ int run(int argc, Char** argv) {
                 check(TimingCase::legacy_clock_only, {legacy});
                 check(TimingCase::other_clock, {other, legacy, weak, "before notBefore", "Timing certificate ESS digest mismatch"});
                 check(TimingCase::v1_legacy, {other, legacy, weak, "ESS v1 SHA-1 digest matches", "SHA-2"});
-                check(TimingCase::v1_shifted, {other, legacy, weak, "before notBefore", "ESS v1 SHA-1 digest mismatch"});
+                check(TimingCase::v1_shifted, {other, legacy, weak, "before notBefore", "ESS v1 SHA-1 digest mismatch",
+                                               "signed=", "attachedDER=", "genTime=", "notBefore=", "notAfter="});
                 check(TimingCase::v1_wrong_serial, {"ESS issuerSerial mismatch"});
                 check(TimingCase::fractional_expiry, {"after notAfter"});
-                check(TimingCase::shifted_legacy, {"128 bytes", weak, "before notBefore", "ESS digest mismatch"});
+                check(TimingCase::shifted_legacy, {"128 bytes", weak, "before notBefore", "ESS digest mismatch",
+                                                   "signed=", "attachedDER=", "genTime=", "notBefore=", "notAfter="});
             }},
             {"Strict CAB timestamps report timing validity and ESS digest failures independently", [&] {
                 auto strict = options(fixtures);
@@ -1594,19 +1596,30 @@ int run(int argc, Char** argv) {
                 require(!plain.catalog_evidence && pesign::to_json(plain).find("catalogEvidence") == std::string::npos,
                         "unsolicited catalog comparison");
                 opts.strict_timestamps = true;
-                const auto reject = [&] {
+                const auto reject = [&](const std::string& expected = "indirect_mismatch") {
                     const auto report = pesign::analyze_bytes(good, opts);
                     require(report.verification.overall == "valid" && report.catalog_evidence &&
                             report.catalog_evidence->verification.overall == "invalid", "unbound catalog member accepted");
+                    const auto& c = *report.catalog_evidence;
+                    if (expected.empty()) {
+                        require(c.catalog_verification == "invalid", "unverifiable catalog reported valid");
+                        return;
+                    }
+                    const auto& binding = c.signatures.at(0).catalog_membership.value();
+                    require(c.catalog_verification == "valid" && binding.status == expected &&
+                            c.issues.size() == 1 && c.issues.front().code == "catalog_member_" + expected &&
+                            c.issues.front().signature_index == 0 &&
+                            c.signatures.front().signers.at(0).verification.overall == "invalid",
+                            "catalog trust and member failure conflated");
                 };
                 const Bytes other(32, 7);
-                save({other}, pe_attr); reject();
+                save({other}, pe_attr); reject("missing");
                 save({digest}, {}); reject();
                 save({digest}, attr(indirect_data(other))); reject();
                 save({digest}, attr(indirect_data(digest, NID_sha1))); reject();
                 save({digest}, concat(pe_attr, pe_attr)); reject();
-                save({digest, digest}, pe_attr); reject();
-                save({digest}, pe_attr, true); reject();
+                save({digest, digest}, pe_attr); reject("duplicate_identical");
+                save({digest}, pe_attr, true); reject("");
                 opts.filename_hint = "example.vbs";
                 auto script = concat(Bytes{0xff, 0xfe}, utf16("' test\r\n"));
                 const auto flat = hash(script);
@@ -1625,7 +1638,7 @@ int run(int argc, Char** argv) {
                 require(pesign::analyze_bytes(script, opts).catalog_evidence->verification.overall == "invalid",
                         "flat catalog skipped BOM bytes");
                 opts.catalog_evidence = fixtures.directory / "missing.cat";
-                reject();
+                reject("");
             }},
             {"Independent catalog discovery retains all candidates and isolates verdicts", [&] {
                 auto opts = options(fixtures);
@@ -1663,6 +1676,12 @@ int run(int argc, Char** argv) {
                     require(d.source == "directories" && d.status == "complete" && d.candidates.size() == 3,
                             "incomplete or duplicate discovery");
                     const auto& duplicate = d.candidates.at(1).verification;
+                    const auto& m = d.candidates.at(1).signatures.at(0).catalog_membership.value();
+                    require(d.candidates.at(0).catalog_verification == "invalid" &&
+                            d.candidates.at(0).signatures.at(0).catalog_membership->status == "verified" &&
+                            d.candidates.at(1).catalog_verification == "valid" && m.status == "duplicate_identical" &&
+                            m.identifiers == 3 && m.matching_indirect_data == 3 && m.algorithm == "SHA-256" &&
+                            d.candidates.at(2).catalog_verification == "valid", "catalog binding evidence lost");
                     require(d.candidates.at(0).verification.signature_value == "invalid" &&
                             duplicate.overall == "invalid" && duplicate.content_digest == "error" &&
                             !duplicate.details.empty() && duplicate.details.front().find("entries: 3") != std::string::npos &&
@@ -1722,6 +1741,47 @@ int run(int argc, Char** argv) {
                 require(pesign::analyze_bytes(cab, opts).catalog_evidence.value().verification.overall == "invalid",
                         "CAB accepted a malformed subject link");
             }},
+            {"Catalog evidence counts conflicting identifiers and checks every signed CTL", [&] {
+                auto opts = options(fixtures);
+                opts.catalog_evidence = fixtures.directory / "conflicts.cat";
+                opts.strict_timestamps = true;
+                const auto digest = image_hash(image());
+                const auto attr = tlv(0x30, concat(oid("1.3.6.1.4.1.311.2.1.4"), tlv(0x31, indirect_data(digest))));
+                const auto check = [&](PKCS7* p7) {
+                    write(opts.catalog_evidence, der(p7, i2d_PKCS7));
+                    const auto result = pesign::analyze_bytes(image(), opts);
+                    require(result.status == "unsigned" && result.catalog_evidence.value().verification.overall == "invalid",
+                            "failed catalog granted trust");
+                    return *result.catalog_evidence;
+                };
+                auto ctl_bytes = microsoft_ctl({digest, digest, digest, digest}, true, attr);
+                require(std::equal(digest.rbegin(), digest.rend(), ctl_bytes.rbegin()), "unexpected indirect digest");
+                ctl_bytes.back() ^= 1;
+                const auto conflict = check(signed_catalog(fixtures, ctl_bytes).get());
+                const auto& m = conflict.signatures.at(0).catalog_membership.value();
+                require(conflict.catalog_verification == "valid" && m.identifiers == 4 && m.matching_indirect_data == 3 &&
+                        m.status == "duplicate_conflicting" && conflict.issues.at(0).code == "catalog_member_duplicate_conflicting",
+                        "conflicting identifier lost or classified as identical");
+                auto outer = signed_catalog(fixtures, microsoft_ctl({digest}, true, attr));
+                auto inner = signed_catalog(fixtures, microsoft_ctl({digest, digest}, true, attr));
+                unsigned_attribute(sk_PKCS7_SIGNER_INFO_value(outer->d.sign->signer_info, 0),
+                                   "1.3.6.1.4.1.311.2.4.1", der(inner.get(), i2d_PKCS7));
+                const auto nested = check(outer.get());
+                require(nested.catalog_verification == "valid" && nested.signatures.size() == 2 &&
+                        nested.signatures[0].verification.overall == "valid" &&
+                        nested.signatures[1].verification.overall == "invalid" &&
+                        nested.issues.at(0).signature_index == 1, "nested member failure hidden by outer CTL");
+                auto broken = signed_catalog(fixtures, microsoft_ctl({digest, digest}, true, attr));
+                sk_PKCS7_SIGNER_INFO_value(broken->d.sign->signer_info, 0)->enc_digest->data[0] ^= 1;
+                const auto damaged = check(broken.get());
+                require(damaged.catalog_verification == "invalid" && damaged.verification.signature_value == "invalid" &&
+                        damaged.signatures.at(0).catalog_membership->status == "duplicate_identical",
+                        "duplicate hid the invalid CMS signature");
+                const auto malformed = check(signed_catalog(fixtures, tlv(0x30, Bytes{0x30, 0x00})).get());
+                require(malformed.catalog_verification == "invalid" &&
+                        malformed.signatures.at(0).catalog_membership->status == "malformed_ctl",
+                        "malformed CTL treated as a valid signed catalog");
+            }},
             {"Legacy catalog members require matching UTF-16 tag and signed PE indirect data", [&] {
                 auto opts = options(fixtures);
                 opts.strict_timestamps = true;
@@ -1759,15 +1819,44 @@ int run(int argc, Char** argv) {
                         const auto report = pesign::analyze_bytes(image(), discovery);
                         const auto& candidate = report.catalog_discovery.value().candidates.at(0);
                         require(report.status == "unsigned" && candidate.legacy_member_sha1 == hex &&
+                                candidate.catalog_verification == "valid" &&
+                                candidate.signatures.at(0).catalog_membership.value().status == "legacy_sha1_only" &&
                                 candidate.verification.cms_signature == "valid" &&
                                 candidate.verification.content_digest == "unsupported" &&
                                 candidate.verification.overall == "invalid", "legacy member granted independent trust");
                     }
                 };
                 check(tag, attr, true);
+                auto independent = opts;
+                independent.catalog_evidence = independent.catalog;
+                independent.catalog.clear();
+                auto shifted = signed_catalog(fixtures, microsoft_ctl({tag}, false, attr));
+                attach_timing(shifted.get(), fixtures, TimingCase::shifted_legacy);
+                write(opts.catalog, der(shifted.get(), i2d_PKCS7));
+                for (bool strict : {false, true}) {
+                    independent.strict_timestamps = strict;
+                    const auto report = pesign::analyze_bytes(image(), independent);
+                    const auto& c = report.catalog_evidence.value();
+                    require(c.catalog_verification == (strict ? "invalid" : "valid") &&
+                            c.verification.overall == "invalid" && c.verification.timestamp == (strict ? "invalid" : "valid") &&
+                            c.legacy_member_sha1 == hex && c.verification.content_digest == "unsupported" &&
+                            c.issues.back().code == "catalog_member_legacy_sha1_only" &&
+                            pesign::to_json(report).find("\"catalogMembership\":{") != std::string::npos &&
+                            pesign::to_text(report).find("catalogVerification: ") != std::string::npos,
+                            "timestamp and legacy membership findings must coexist");
+                    if (strict) {
+                        const auto text = pesign::to_text(report);
+                        require(text.find("before notBefore") != std::string::npos &&
+                                text.find("attachedDER=") != std::string::npos, "catalog timestamp evidence lost");
+                    }
+                }
                 auto other = digest;
                 other.back() ^= 1;
                 check(tag, indirect(indirect_data(other, NID_sha1)), false);
+                const auto mismatch = pesign::analyze_bytes(image(), independent).catalog_evidence.value();
+                require(mismatch.catalog_verification == "valid" && mismatch.legacy_member_sha1.empty() &&
+                        mismatch.signatures.at(0).catalog_membership.value().status == "indirect_mismatch" &&
+                        mismatch.verification.overall == "invalid", "unbound legacy identifier reported as a match");
                 check(tag, indirect(indirect_data(digest, NID_sha256)), false);
                 check(tag, indirect(indirect_data(digest, NID_sha1, "1.3.6.1.4.1.311.2.1.25")), false);
                 check(tag, {}, false);
