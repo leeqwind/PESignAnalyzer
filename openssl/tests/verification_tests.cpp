@@ -2,6 +2,7 @@
 #include "verification_internal.h"
 #include "verification_fixtures.h"
 #include "timing_fixtures.h"
+#include "catalog_page_fixtures.h"
 
 #include <functional>
 #include <initializer_list>
@@ -1883,6 +1884,156 @@ int run(int argc, Char** argv) {
                 check(join({entry(a), changed_image}), "duplicate_pe_metadata");
                 check(join({changed_image, entry(b)}), "duplicate_pe_metadata");
                 check(join({driver(file_a), driver(file_b), changed_image}), "duplicate_pe_metadata", 3);
+            }},
+            {"PE page tables bind the header, raw section pages and the terminal offset", [&] {
+                for (bool plus : {false, true}) {
+                    auto pe = catalog_pe::sample(plus);
+                    const auto expected = catalog_pe::pages(pe, plus);
+                    require(pesign::detail::compute_pe_page_hashes(pe) == expected, "wrong PE page table");
+                    put32(pe, 0x98 + 64, 9);
+                    require(pesign::detail::compute_pe_page_hashes(pe) == expected, "checksum included in page hash");
+                    pe[0x50] ^= 1;
+                    require(pesign::detail::compute_pe_page_hashes(pe) != expected, "header modification missed");
+                    pe[0x50] ^= 1;
+                    pe.back() ^= 1;
+                    require(pesign::detail::compute_pe_page_hashes(pe) != expected, "partial page modification missed");
+                }
+                auto pe = catalog_pe::sample();
+                pe.resize(0x1400, 0x55);
+                put32(pe, 0x98 + 224 + 16, 0x1200);
+                auto table = pesign::detail::compute_pe_page_hashes(pe);
+                const auto full = hash(Bytes(pe.begin() + 512, pe.begin() + 4608), EVP_sha256());
+                const auto tail = hash(concat(Bytes(512, 0x55), Bytes(3584)), EVP_sha256());
+                require(table.size() == 144 && table[73] == 0x12 && table[109] == 0x14 &&
+                        std::equal(full.begin(), full.end(), table.begin() + 40) &&
+                        std::equal(tail.begin(), tail.end(), table.begin() + 76), "incorrect full or partial page");
+                for (const auto& invalid : {image(), Bytes(64), Bytes{}}) {
+                    bool rejected = false;
+                    try { (void)pesign::detail::compute_pe_page_hashes(invalid); }
+                    catch (const pesign::ParseError&) { rejected = true; }
+                    require(rejected, "unsupported page hash layout accepted");
+                }
+            }},
+            {"Every duplicate must independently bind the PE and all declared page hashes", [&] {
+                using namespace catalog_pe;
+                const auto pe = sample();
+                const auto digest = image_hash(pe);
+                const auto table = pages(pe);
+                const auto simple = indirect(digest, plain());
+                const auto with_pages = indirect(digest, paged(table));
+                const auto entry = [&](std::vector<Bytes> fields) {
+                    return microsoft_ctl_entry(digest, attributes(std::move(fields)));
+                };
+                const auto a = entry({info(), simple});
+                const auto b = entry({info(), with_pages});
+                const auto dir = fixtures.directory / "duplicate-policy";
+                std::filesystem::create_directories(dir);
+                auto opts = options(fixtures);
+                opts.strict_timestamps = true;
+                opts.catalog_evidence = dir / "all.cat";
+                const auto analyze = [&](PKCS7* cat) {
+                    write(opts.catalog_evidence, der(cat, i2d_PKCS7));
+                    const auto r = pesign::analyze_bytes(pe, opts);
+                    require(r.status == "unsigned" && r.catalog_evidence.has_value(), "catalog changed primary status");
+                    return *r.catalog_evidence;
+                };
+                const auto sign = [&](const Bytes& entries) {
+                    return signed_catalog(fixtures, microsoft_ctl_entries(entries, true));
+                };
+                const auto unique = analyze(sign(join({a,a})).get());
+                require(unique.verification.overall == "invalid" &&
+                        !unique.signatures[0].catalog_membership->duplicate_check, "default uniqueness rule changed");
+                opts.verify_duplicate_members = true;
+                const auto check = [&](const Bytes& entries, bool pass) {
+                    const auto e = analyze(sign(entries).get());
+                    const auto& m = e.signatures.at(0).catalog_membership.value();
+                    require(e.catalog_verification == "valid" && e.verification.overall == (pass ? "valid" : "invalid") &&
+                            e.verification.content_digest == (pass ? "valid" : "error") &&
+                            (m.status == "verified_duplicates") == pass && m.duplicate_check.has_value(),
+                            "unexpected duplicate verdict: " + m.status);
+                    return *m.duplicate_check;
+                };
+                check(join({a,a}), true);
+                const auto both = check(join({b,b}), true);
+                require(both.page_hash_entries == 2 && both.verified_page_hash_entries == 2, "identical claims not checked");
+                const auto mixed = check(join({a,b,a}), true);
+                require(mixed.supported_images == 3 && mixed.page_hash_entries == 1 &&
+                        mixed.verified_page_hash_entries == 1, "lost page claim in mixed records");
+                const auto hint = [&](const char* value) { return entry({info(), simple, named("Hint",value)}); };
+                check(join({hint("one"),hint("two")}), true);
+                const auto driver = [&](const char* file, const char* os) {
+                    return entry({info(), simple, named("File",file), named("OSAttr",os)});
+                };
+                check(join({driver("a","2:10.0"),driver("b","2:10.0")}), true);
+                require(!check(join({driver("a","2:10.0"),driver("b","2:11.0")}), false).consistent_metadata,
+                        "changed OS constraint ignored");
+                const auto trusted = entry({info(),with_pages,named("PETrusted","1"),named("Hint","other")});
+                const auto policy = check(join({trusted,hint("one")}), false);
+                require(!policy.consistent_metadata && policy.verified_page_hash_entries == 1,
+                        "valid page hashes masked policy metadata");
+                const auto unknown = entry({info(),simple,attr("1.2.3.4",tlv(4,{1}))});
+                check(join({unknown,unknown}), false);
+                auto wrong_class = paged(table);
+                const auto cls = std::find(wrong_class.begin(), wrong_class.end(), 0xa6);
+                require(cls != wrong_class.end(), "missing page moniker fixture");
+                *cls ^= 1;
+                auto wrong_flags = plain();
+                wrong_flags[5] ^= 0x20;
+                auto wrong_info = info();
+                wrong_info[wrong_info.size() - 2] = 0x81;
+                for (const auto& invalid : {entry({simple}), entry({info(),info(),simple}),
+                     entry({wrong_info,simple}), entry({info(),indirect(digest,wrong_class)}),
+                     entry({info(),indirect(digest,wrong_flags)}),
+                     entry({info(),simple,simple}), entry({info(),indirect(Bytes(32),plain())}),
+                     entry({info(),indirect(digest,plain(),"1.2.3.4")}),
+                     entry({info(),indirect(digest,paged(table,"1.3.6.1.4.1.311.2.3.1"))}),
+                     entry({info(),indirect(digest,paged({}))}),
+                     entry({info(),indirect(digest,paged(concat(table,{0})))}),
+                     entry({info(),indirect(digest,paged(concat(table,Bytes(36))))}),
+                     entry({info(),indirect(digest,paged(Bytes(table.begin(),table.end()-36)))}),
+                     microsoft_ctl_entry(digest,concat(simple,info()))}) {
+                    check(join({a,invalid,b}), false);
+                }
+                // Mutate offsets, header/section hashes, and the final zero digest.
+                for (std::size_t pos : {0u,4u,36u,40u,72u,76u,107u}) {
+                    auto bad = table;
+                    bad[pos] ^= 1;
+                    const auto invalid = entry({info(),indirect(digest,paged(bad))});
+                    const auto failure = check(join({invalid,invalid}), false);
+                    require(failure.page_hash_entries == 2 && !failure.verified_page_hash_entries,
+                            "identical wrong page tables accepted");
+                    check(join({b,a,invalid}), false);
+                    check(join({invalid,b}), false);
+                }
+                auto broken = sign(join({a,b}));
+                sk_PKCS7_SIGNER_INFO_value(broken->d.sign->signer_info,0)->enc_digest->data[0] ^= 1;
+                const auto bad_cms = analyze(broken.get());
+                require(bad_cms.catalog_verification == "invalid" && bad_cms.verification.overall == "invalid",
+                        "all-member check replaced CMS verification");
+                auto timed = sign(join({a,b}));
+                attach_timing(timed.get(), fixtures, TimingCase::changed);
+                const auto bad_time = analyze(timed.get());
+                require(bad_time.verification.timestamp == "invalid" && bad_time.verification.overall == "invalid",
+                        "all-member check replaced strict timestamp policy");
+                opts.strict_timestamps = false;
+                check(join({a,b}), true);
+                check(join({a,unknown}), false);
+                opts.strict_timestamps = true;
+                auto outer = sign(join({a,b}));
+                auto inner = sign(join({unknown,unknown}));
+                unsigned_attribute(sk_PKCS7_SIGNER_INFO_value(outer->d.sign->signer_info,0),
+                                   "1.3.6.1.4.1.311.2.4.1",der(inner.get(),i2d_PKCS7));
+                const auto nested = analyze(outer.get());
+                require(nested.catalog_verification == "valid" && nested.verification.overall == "invalid" &&
+                        nested.issues.at(0).signature_index == 1, "nested duplicate ignored");
+                write(opts.catalog_evidence, der(sign(join({a,b})).get(), i2d_PKCS7));
+                opts.catalog_evidence.clear();
+                opts.discover_catalog_evidence = true;
+                opts.catalog_directories = {dir};
+                const auto result = pesign::analyze_bytes(pe, opts);
+                require(result.catalog_discovery->candidates.at(0).verification.overall == "valid" &&
+                        pesign::to_json(result).find("\"verifiedPageHashEntries\":1") != std::string::npos,
+                        "independent discovery lost verified evidence");
             }},
             {"Catalog evidence counts conflicting identifiers and checks every signed CTL", [&] {
                 auto opts = options(fixtures);

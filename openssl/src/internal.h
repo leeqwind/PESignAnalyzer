@@ -38,6 +38,9 @@ struct AnalysisContext : Options {
     explicit AnalysisContext(const Options& options) : Options(options) {}
     mutable std::array<std::shared_ptr<TrustSources>, 3> trust;
     mutable ImageDigests digests;
+    // Per analyzed PE, shared by its catalog candidates and nested CTLs.
+    // Empty after a failed computation. Never cache bytes supplied by a CTL.
+    mutable std::optional<std::vector<std::uint8_t>> pe_page_hashes;
     bool allow_overlap = false;
     std::set<std::string> revoked;
     std::vector<std::uint8_t> detached;

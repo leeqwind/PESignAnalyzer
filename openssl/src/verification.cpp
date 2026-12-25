@@ -696,7 +696,7 @@ std::string content_verification(PKCS7* p7, Signature& signature, Bytes encoded,
         if (!options.catalog_evidence.empty() || options.discover_catalog_evidence) {
             // Verify the signed CTL just as for a standalone catalog. Apply
             // membership only after all signers and nested signatures are summarized.
-            signature.catalog_membership = catalog_membership(encoded.data, encoded.size, options);
+            signature.catalog_membership = catalog_membership(encoded.data, encoded.size, options, pe);
             signature.computed_digest = hex_bytes(signature.catalog_membership->algorithm == "SHA-1" ?
                 options.catalog_member_sha1 : options.catalog_member_sha256);
             return signature.catalog_membership->status == "malformed_ctl" ? "invalid" : "valid";

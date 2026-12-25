@@ -68,6 +68,7 @@ struct Options {
     std::filesystem::path catalog_evidence; // Compare independently with a signed SHA-256 catalog member.
     bool discover_catalog_evidence = false; // Enumerate independently, using catalog_directories or Windows.
     bool windows_signature_source = false; // Opt in to a separate native catalog-first observation.
+    bool verify_duplicate_members = false; // Independent evidence only. Require every duplicate PE binding.
 };
 
 struct Verification {
@@ -121,11 +122,20 @@ struct Signer {
 };
 
 // Per signed CTL. Identifier hits alone never establish membership or trust.
+struct CatalogDuplicateCheck {
+    std::string kind; // Original duplicate classification, including on success.
+    bool consistent_metadata = true;
+    std::size_t supported_images = 0;
+    std::size_t page_hash_entries = 0;
+    std::size_t verified_page_hash_entries = 0;
+};
+
 struct CatalogMembership {
     std::string status = "not_checked";
     std::string algorithm;
     std::size_t identifiers = 0;
     std::size_t matching_indirect_data = 0;
+    std::optional<CatalogDuplicateCheck> duplicate_check;
 };
 
 struct Signature {

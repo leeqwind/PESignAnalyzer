@@ -198,10 +198,10 @@ PESignAnalyzerOpenSSL.exe --strict-timestamps --discover-catalog-evidence --json
 
 两种对照模式均要求 Microsoft v2 Catalog 中的 SHA-256 条目。PE 使用无重叠布局的
 Authenticode 摘要，有签名布局的 CAB 使用其格式摘要。脚本、MSI 系列和作为成员的
-CAT 使用完整文件字节，包括签名本身。要求唯一的成员标识、
+CAT 使用完整文件字节，包括签名本身。默认要求唯一的成员标识、
 同一条目的唯一间接摘要以及文件计算值一致，并核对摘要算法和对象类型。
 目录签名、时间戳、证书链和吊销检查沿用本次验证选项。
-重复命中相同的成员条目也会拒绝。对仅有旧式 v1 PE 标签的候选，
+默认也会拒绝完全相同的重复条目。对仅有旧式 v1 PE 标签的候选，
 匹配后输出 `legacyMemberSha1` 供诊断，contentDigest 为 unsupported，不授予独立信任。
 这不改变已有的普通 PE 目录回退规则。
 
@@ -211,14 +211,15 @@ CAT 使用完整文件字节，包括签名本身。要求唯一的成员标识�
   信任链和配置的吊销检查。判断文件与目录的配对仍须读取 `verification`。
 - 每份签名的 `signatures[].catalogMembership` 记录用于查找的 `algorithm`、
   命中标识数 `identifiers` 以及同条目内类型与摘要都相符的数量 `matchingIndirectData`。
-  只有 `status=verified` 满足成员要求，单凭该状态无法证明目录可信。
-- `legacy_sha1_only` 表示仅匹配旧式 SHA-1。所有重复标识都验证失败。`duplicate_identical`
+  `verified` 表示唯一绑定通过。启用下述全量核验后，`verified_duplicates` 也满足成员要求。
+  单凭成员状态无法证明目录可信。
+- `legacy_sha1_only` 表示仅匹配旧式 SHA-1。`duplicate_identical`
   表示完整 DER 相同。`duplicate_hint_only` 表示每条记录都绑定相同的 PE SHA-256，
   只有单个已识别的 `Hint` 路径值及相应长度编码不同。`duplicate_file_only` 表示差异仅在
   单个 `File` 文件名及相应长度编码，允许存在一个逐字节相同的 `OSAttr`。两种诊断均要求其他
   属性及其顺序完全相同。路径、文件名和枚举顺序不参与消歧。
   `duplicate_pe_metadata` 表示每条记录的 PE SHA-256 都匹配，但 `SpcPeImageData` 的原始
-  DER 不同，其他属性也可能有差异。该状态只比较编码，不表示已验证其中的页哈希。
+  DER 不同，其他属性也可能有差异。该分类本身只比较编码。
   其余 DER 差异归入 `duplicate_conflicting`。`indirect_mismatch` 表示标识命中但同条目缺少唯一、
   匹配的间接数据。无命中、类型不支持、列表损坏分别为 `missing`、`unsupported_profile`、
   `malformed_ctl`。未能解析签名时可能没有成员信息。
@@ -226,6 +227,28 @@ CAT 使用完整文件字节，包括签名本身。要求唯一的成员标识�
   只有一个额外 ESS 引用且摘要不符时列出签名内的值和随附证书完整 DER 的摘要。
   即使 genTime 位于有效期内，也会在摘要不匹配时给出该结论和三个原始时间字段。
   不进行时区修正，也不以目录或其他签名的时间代替失败的时间戳。
+
+#### 全量核验重复 PE 成员
+
+```powershell
+PESignAnalyzerOpenSSL.exe --strict-timestamps --verify-duplicate-members --discover-catalog-evidence --json sample.dll
+PESignAnalyzerOpenSSL.exe --strict-timestamps --verify-duplicate-members --catalog-evidence package.cat --json sample.dll
+```
+
+`--verify-duplicate-members` 或 C++ 的 `Options::verify_duplicate_members` 仅用于独立目录对照，
+也可配合 `--windows-signature-source`。默认关闭。开启后，每份签名的 CTL 单独计数。
+仅支持 Microsoft v2 PE SHA-256 重复成员，必须同时满足以下条件。
+
+- 每条记录都具有唯一的 PE 成员信息和唯一的同条目间接数据，算法、类型和摘要匹配。
+  完整记录相同也逐条检查。不同的 `Hint` 或 `File` 值仅作名称，不能选择记录。
+  `OSAttr` 必须一致。未知属性、`PETrusted`、不支持的编码或元数据冲突均拒绝。
+- 映像数据必须是支持的空文件链接或 SHA-256 页哈希形式。对带页表的记录使用 4 KiB PE
+  布局重算头部和节数据，逐字节比较偏移、摘要、末页补零结果和终止记录。任一页表不匹配、
+  无法重算或有多余内容即失败。无页表记录不能覆盖其他记录的页哈希要求。
+- `catalogMembership.duplicateCheck` 保留原分类 `kind`、属性检查 `consistentMetadata`、
+  支持的映像数 `supportedImages`、带页表的记录数 `pageHashEntries` 和页表核验通过的记录数
+  `verifiedPageHashEntries`。这些计数按成员记录统计。唯一成员仍沿用原规则。
+  目录签名、时间戳、链和吊销验证独立生效，主文件结果及普通目录回退不变。
 
 ### 观察 Windows 选取的签名来源
 
@@ -491,11 +514,11 @@ Legacy Microsoft v1 catalog tags must match both the PE indirect digest in the
 same entry and the computed file digest.
 For an independent comparison, `--catalog-evidence file.cat` implies verification
 and disables fallback. Only the direct file result determines the exit code.
-Read `catalogEvidence.verification` separately. The comparison requires a unique
+Read `catalogEvidence.verification` separately. By default the comparison requires a unique
 Microsoft v2 SHA-256 identifier and matching typed indirect data in the same entry.
 The member digest covers the PE Authenticode stream, the signed CAB layout,
 or the whole file for scripts, installers and standalone catalogs. A matching
-legacy v1 PE SHA-1 tag is diagnostic only. Duplicate identifiers fail verification.
+legacy v1 PE SHA-1 tag is diagnostic only.
 Use `--discover-catalog-evidence` for independent verification of all candidates
 from the Windows catalog database or from explicit `--catalog-dir` locations.
 It implies verification, disables primary fallback and preserves the direct exit
@@ -507,9 +530,9 @@ For each comparison, `catalogVerification` covers the signed CTL, including all
 signers, independently of membership. Use `verification` for the pair verdict.
 Each `signatures[].catalogMembership` reports the lookup algorithm, the number
 of matching identifiers and how many have matching typed indirect data in that
-entry. Only `verified` satisfies membership. `legacy_sha1_only`, `missing`,
+entry. `verified` indicates a unique binding. `legacy_sha1_only`, `missing`,
 `indirect_mismatch`, `unsupported_profile` and `malformed_ctl` fail the pair.
-All duplicate identifiers fail. `duplicate_identical` means identical DER.
+Duplicate identifiers fail by default. `duplicate_identical` means identical DER.
 `duplicate_hint_only` requires matching typed PE SHA-256 data in every entry
 with differences confined to a single recognized signed `Hint` path and the
 associated lengths. `duplicate_file_only` applies the same check to a single
@@ -517,8 +540,23 @@ associated lengths. `duplicate_file_only` applies the same check to a single
 match in order and encoding. Neither names nor enumeration order select a member.
 `duplicate_pe_metadata` means all typed PE SHA-256 digests match but the
 `SpcPeImageData` encodings differ, possibly alongside other changes. This
-comparison does not verify page hashes. Remaining DER differences are reported
+classification alone does not verify page hashes. Remaining DER differences are reported
 as `duplicate_conflicting`.
+
+With independent evidence only, `--verify-duplicate-members` (C++
+`Options::verify_duplicate_members`) can return `verified_duplicates` for
+Microsoft v2 PE SHA-256 members. Every record must bind the same image with
+unique typed indirect data, supported member information and compatible
+attributes. Only recognized name values may vary. Unknown attributes,
+`PETrusted`, inconsistent OS constraints and malformed encodings fail.
+Each supported PE image link is either empty or carries a SHA-256 page table.
+Every declared table must match the recomputed 4 KiB header and section
+pages, offsets and terminal record. `catalogMembership.duplicateCheck`
+retains the original `kind`, `consistentMetadata`, `supportedImages`,
+`pageHashEntries` and `verifiedPageHashEntries`. Counts refer to entries.
+This option leaves unique members, primary verification, fallback and all
+signature, chain, revocation and timestamp requirements unchanged.
+
 Strict timestamp diagnostics include the original times for validity failures
 and both digests for a single additional ESS reference that does not match the
 attached timing certificate. The mismatch also shows the original times when

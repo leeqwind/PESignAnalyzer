@@ -137,10 +137,19 @@ std::string signer(const Signer& s) {
 }
 
 std::string membership(const CatalogMembership& m) {
-    return "{\"status\":" + quote(m.status)
+    auto text = "{\"status\":" + quote(m.status)
         + ",\"algorithm\":" + quote(m.algorithm)
         + ",\"identifiers\":" + std::to_string(m.identifiers)
-        + ",\"matchingIndirectData\":" + std::to_string(m.matching_indirect_data) + "}";
+        + ",\"matchingIndirectData\":" + std::to_string(m.matching_indirect_data);
+    if (m.duplicate_check) {
+        const auto& d = *m.duplicate_check;
+        text += ",\"duplicateCheck\":{\"kind\":" + quote(d.kind)
+            + ",\"consistentMetadata\":" + (d.consistent_metadata ? "true" : "false")
+            + ",\"supportedImages\":" + std::to_string(d.supported_images)
+            + ",\"pageHashEntries\":" + std::to_string(d.page_hash_entries)
+            + ",\"verifiedPageHashEntries\":" + std::to_string(d.verified_page_hash_entries) + "}";
+    }
+    return text + "}";
 }
 
 std::string signature(const Signature& s) {

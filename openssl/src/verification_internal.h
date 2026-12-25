@@ -53,7 +53,8 @@ void verify_pkcs7(const std::uint8_t* data, std::size_t size,
 bool catalog_within_limits(const std::vector<std::uint8_t>& bytes);
 bool catalog_content_valid(const std::uint8_t* data, std::size_t size);
 CatalogMembership catalog_membership(const std::uint8_t* data, std::size_t size,
-                                     const AnalysisContext& options);
+                                     const AnalysisContext& options, const std::vector<std::uint8_t>& pe);
+std::vector<std::uint8_t> compute_pe_page_hashes(const std::vector<std::uint8_t>& pe);
 constexpr std::size_t max_catalog_candidates = 64;
 struct CatalogRanks {
     std::size_t sha256 = 0;

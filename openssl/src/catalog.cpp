@@ -77,15 +77,20 @@ enum class MemberName { unknown, hint, file, os_attr };
 struct PeMemberLayout {
     View image, before, after;
     MemberName name = MemberName::unknown;
+    View os_attr, digest_info;
+    bool member_info = false;
+    bool understood = true;
 };
 struct MemberProbe {
     const AnalysisContext& options;
+    const std::vector<std::uint8_t>& pe;
     CatalogMembership result;
     View first;
     PeMemberLayout first_layout;
     bool identical = true;
     bool same_image = true;
     bool name_only = true;
+    bool single_usage = false;
 };
 bool visit_members(View encoded, const pesign_catalog::VisitMember& visit, MemberProbe* probe = nullptr);
 
@@ -205,6 +210,57 @@ bool same_bytes(View a, View b) {
     return a.size == b.size && (!a.size || std::equal(a.data, a.data + a.size, b.data));
 }
 
+// Accept only the complete serialized SHA-256 page-hash moniker. All
+// wrappers are single-valued, with no trailing data or unparsed extensions.
+View page_table(View image) {
+    static constexpr std::uint8_t profile[] = {0x03,0x02,0x05,0xa0};
+    static constexpr std::uint8_t class_id[] = {
+        0xa6,0xb5,0x86,0xd5,0xb4,0xa1,0x24,0x66,0xae,0x05,0xa2,0x17,0xda,0x8e,0x60,0xd6};
+    const auto single = [](View data, unsigned tag, Element& out) {
+        std::size_t pos = 0;
+        return next(data, pos, out) && pos == data.size && out.tag == tag;
+    };
+    Element pe, flags, link, moniker, cls, serialized, objects, attr, type, values, table;
+    if (!single(image, 0x30, pe) || !pair_fields(pe.body, flags, link) ||
+        !same_bytes(flags.encoded, {profile, sizeof(profile)}) || link.tag != 0xa0 ||
+        !single(link.body, 0xa1, moniker) || !pair_fields(moniker.body, cls, serialized) ||
+        cls.tag != 4 || !same_bytes(cls.body, {class_id, sizeof(class_id)}) || serialized.tag != 4 ||
+        !single(serialized.body, 0x31, objects) || !single(objects.body, 0x30, attr) ||
+        !pair_fields(attr.body, type, values) || oid(type) != "1.3.6.1.4.1.311.2.3.2" ||
+        values.tag != 0x31 || !single(values.body, 4, table) || !table.body.size ||
+        table.body.size > max_table_bytes || table.body.size % 36) return {};
+    return table.body;
+}
+
+void check_duplicate(MemberProbe& probe, const PeMemberLayout& entry) {
+    auto& check = *probe.result.duplicate_check;
+    const auto& first = probe.first_layout;
+    if (!probe.single_usage || !entry.understood || !entry.member_info || entry.name != first.name ||
+        !same_bytes(entry.os_attr, first.os_attr) || !same_bytes(entry.digest_info, first.digest_info))
+        check.consistent_metadata = false;
+
+    // The empty file link is a distinct, fully encoded form. A broken
+    // page-hash list must never be interpreted as absence of page hashes.
+    static constexpr std::uint8_t plain[] = {0x30,0x0a,0x03,0x02,0x05,0xa0,0xa0,0x04,0xa2,0x02,0x80,0x00};
+    if (same_bytes(entry.image, {plain, sizeof(plain)})) {
+        ++check.supported_images;
+        return;
+    }
+    const auto table = page_table(entry.image);
+    if (!table.data) return;
+    ++check.supported_images;
+    ++check.page_hash_entries;
+    auto& expected = probe.options.pe_page_hashes;
+    if (!expected) {
+        try {
+            expected = compute_pe_page_hashes(probe.pe);
+        } catch (const ParseError&) {
+            expected.emplace(); // Fail closed, including on subsequent candidates.
+        }
+    }
+    if (same_bytes(table, {expected->data(), expected->size()})) ++check.verified_page_hash_entries;
+}
+
 // Recognize only the observed CAT_NAMEVALUE encoding. Do not interpret
 // paths, normalize strings or compare them with the file being verified.
 MemberName member_name(View values) {
@@ -239,7 +295,7 @@ View indirect_member(View attributes, CatalogMemberKind kind, bool sha256, PeMem
                              kind == CatalogMemberKind::cab ? "1.3.6.1.4.1.311.2.1.28" : "1.3.6.1.4.1.311.2.1.25";
     const unsigned subject_tag = kind == CatalogMemberKind::pe ? 0x30 : kind == CatalogMemberKind::cab ? 0xa1 : 0xa2;
     std::size_t pos = 0, count = 0;
-    View digest;
+    View digest, previous;
     bool os_attr = false, ambiguous = false;
     while (pos < attributes.size) {
         const auto start = pos;
@@ -248,11 +304,19 @@ View indirect_member(View attributes, CatalogMemberKind kind, bool sha256, PeMem
             !pair_fields(attr.body, type, values) || values.tag != 0x31) return {};
         const auto id = oid(type);
         if (id.empty()) return {};
+        if (layout) {
+            // A DER SET OF is sorted by the complete encoded attributes.
+            if (previous.data && std::lexicographical_compare(attr.encoded.data,
+                attr.encoded.data + attr.encoded.size, previous.data, previous.data + previous.size))
+                layout->understood = false;
+            previous = attr.encoded;
+        }
         if (layout && !ambiguous && id == "1.3.6.1.4.1.311.12.2.1") {
             const auto name = member_name(values.body);
             if (name == MemberName::os_attr && !os_attr) {
                 // Keep OSAttr in the byte comparison. Only File may accompany it.
                 os_attr = true;
+                layout->os_attr = attr.encoded;
             } else if (layout->before.data || (name != MemberName::hint && name != MemberName::file)) {
                 ambiguous = true;
             } else {
@@ -261,7 +325,17 @@ View indirect_member(View attributes, CatalogMemberKind kind, bool sha256, PeMem
                 layout->after = {attributes.data + pos, attributes.size - pos};
             }
         }
-        if (id != "1.3.6.1.4.1.311.2.1.4") continue;
+        if (id != "1.3.6.1.4.1.311.2.1.4") {
+            if (layout && id == "1.3.6.1.4.1.311.12.2.3") {
+                // CAT_MEMBERINFO2 with the default PE subject, exactly once.
+                if (layout->member_info || values.body.size != 2 ||
+                    values.body.data[0] != 0x80 || values.body.data[1] != 0) layout->understood = false;
+                layout->member_info = true;
+            } else if (layout && id != "1.3.6.1.4.1.311.12.2.1") {
+                layout->understood = false;
+            }
+            continue;
+        }
         std::size_t offset = 0;
         Element indirect, subject, info, image_type, image, algorithm, hash;
         if (digest.data || !next(values.body, offset, indirect) || offset != values.body.size ||
@@ -280,11 +354,16 @@ View indirect_member(View attributes, CatalogMemberKind kind, bool sha256, PeMem
         offset = 0;
         if (!next(algorithm.body, offset, hash_oid) || oid(hash_oid) != (sha256 ? sha256_oid : "1.3.14.3.2.26") ||
             !absent_or_null(algorithm.body, offset)) return {};
-        if (layout) layout->image = image.encoded;
+        if (layout) {
+            layout->image = image.encoded;
+            layout->digest_info = info.encoded;
+        }
         digest = hash.body;
     }
-    if (layout && (ambiguous || (os_attr && layout->name != MemberName::file)))
+    if (layout && (ambiguous || (os_attr && layout->name != MemberName::file))) {
         layout->name = MemberName::unknown;
+        layout->understood = false;
+    }
     return digest;
 }
 
@@ -324,6 +403,13 @@ void probe_member(MemberProbe& probe, View encoded, View tag, View attributes, b
         probe.same_image = probe.same_image && same_bytes(layout.image, first.image);
         probe.name_only = probe.name_only && layout.name != MemberName::unknown && layout.name == first.name &&
             same_bytes(layout.before, first.before) && same_bytes(layout.after, first.after);
+        if (probe.options.verify_duplicate_members && !legacy && kind == CatalogMemberKind::pe) {
+            if (result.identifiers == 2) {
+                result.duplicate_check.emplace();
+                check_duplicate(probe, first);
+            }
+            check_duplicate(probe, layout);
+        }
     }
     if (hash.size == target.size() && std::equal(target.begin(), target.end(), hash.data))
         ++result.matching_indirect_data;
@@ -346,6 +432,7 @@ bool visit_members(View encoded, const pesign_catalog::VisitMember& visit, Membe
         const auto id = oid(usage);
         if (id.empty()) return false;
         if (id == "1.3.6.1.4.1.311.12.1.1") microsoft_list = true;
+        if (probe && microsoft_list && usage.encoded.size == field.body.size) probe->single_usage = true;
     }
     if (!next(root.body, cursor, field)) return false;
     if (field.tag == 4 && !next(root.body, cursor, field)) return false; // ListIdentifier.
@@ -438,8 +525,8 @@ bool catalog_content_valid(const std::uint8_t* data, std::size_t size) {
 }
 
 CatalogMembership catalog_membership(const std::uint8_t* data, std::size_t size,
-                                     const AnalysisContext& options) {
-    MemberProbe probe{options, {}, {}, {}};
+                                     const AnalysisContext& options, const std::vector<std::uint8_t>& pe) {
+    MemberProbe probe{options, pe, {}, {}, {}};
     auto& result = probe.result;
     if (!visit_members({data, size}, {}, &probe)) result.status = "malformed_ctl";
     else if (result.algorithm.empty()) result.status = "unsupported_profile";
@@ -451,6 +538,15 @@ CatalogMembership catalog_membership(const std::uint8_t* data, std::size_t size,
             if (!probe.same_image) result.status = "duplicate_pe_metadata";
             else if (probe.name_only)
                 result.status = probe.first_layout.name == MemberName::file ? "duplicate_file_only" : "duplicate_hint_only";
+        }
+        if (result.duplicate_check) {
+            auto& check = *result.duplicate_check;
+            check.kind = result.status;
+            if (result.status != "duplicate_conflicting" &&
+                result.matching_indirect_data == result.identifiers && check.consistent_metadata &&
+                check.supported_images == result.identifiers &&
+                check.verified_page_hash_entries == check.page_hash_entries)
+                result.status = "verified_duplicates";
         }
     } else if (!result.matching_indirect_data) result.status = "indirect_mismatch";
     else result.status = result.algorithm == "SHA-256" ? "verified" : "legacy_sha1_only";
@@ -498,7 +594,7 @@ void require_membership(Analysis& catalog) {
             continue;
         }
         const auto& member = *signature.catalog_membership;
-        if (member.status == "verified") continue;
+        if (member.status == "verified" || member.status == "verified_duplicates") continue;
         Issue issue;
         issue.signature_index = static_cast<int>(i);
         issue.code = "catalog_member_" + member.status;
@@ -515,6 +611,17 @@ void require_membership(Analysis& catalog) {
                 " (different DER)";
             issue.reason = "Duplicate " + member.algorithm + " catalog member entries: " +
                 std::to_string(member.identifiers) + description;
+            if (member.duplicate_check) {
+                const auto& check = *member.duplicate_check;
+                if (member.matching_indirect_data != member.identifiers)
+                    issue.reason += ". Missing, ambiguous or mismatched indirect data";
+                if (!check.consistent_metadata)
+                    issue.reason += ". Unsupported or inconsistent signed member attributes";
+                if (check.supported_images != member.identifiers)
+                    issue.reason += ". Unsupported or malformed SpcPeImageData";
+                if (check.page_hash_entries != check.verified_page_hash_entries)
+                    issue.reason += ". PE page hash verification failed";
+            }
         } else if (member.status == "indirect_mismatch") {
             issue.reason = "Catalog identifier found without unique matching typed indirect data in the same entry";
         } else if (member.status == "unsupported_profile") {
@@ -636,6 +743,8 @@ Analysis analyze_with_options(const std::vector<std::uint8_t>& bytes,
             throw ParseError("windows_signature_source conflicts with catalog_directories and offline_roots");
         options.discover_catalog_evidence = true;
     }
+    if (options.verify_duplicate_members && !options.discover_catalog_evidence && options.catalog_evidence.empty())
+        throw ParseError("verify_duplicate_members requires independent catalog evidence");
     if (options.discover_catalog_evidence) {
         if (options.embedded_only || !options.catalog.empty() || !options.catalog_evidence.empty())
             throw ParseError("discover_catalog_evidence conflicts with embedded_only, catalog and catalog_evidence");
