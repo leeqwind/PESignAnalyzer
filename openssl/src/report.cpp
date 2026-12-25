@@ -190,12 +190,19 @@ void certificate_text(std::ostringstream& out, const Certificate& c, const char*
 static std::string catalog_json(const CatalogEvidence& c) {
     return "{\"file\":" + quote(c.file) + ",\"digestKind\":" + quote(c.digest_kind)
         + ",\"memberSha256\":" + quote(c.member_sha256)
+        + (c.legacy_member_sha1.empty() ? "" : ",\"legacyMemberSha1\":" + quote(c.legacy_member_sha1))
         + ",\"verification\":" + quote(c.verification.overall)
         + ",\"verificationResult\":" + verification(c.verification)
         + ",\"signatures\":" + array(c.signatures, signature)
         + ",\"issues\":" + array(c.issues, issue)
         + ",\"warnings\":" + array(c.warnings, quote)
         + ",\"errors\":" + array(c.errors, quote) + "}";
+}
+
+static std::string discovery_json(const CatalogDiscovery& d) {
+    return "{\"source\":" + quote(d.source) + ",\"status\":" + quote(d.status)
+        + ",\"candidates\":" + array(d.candidates, catalog_json)
+        + ",\"warnings\":" + array(d.warnings, quote) + "}";
 }
 
 std::string to_json(const Analysis& a) {
@@ -211,6 +218,7 @@ std::string to_json(const Analysis& a) {
         + ",\"signatureType\":" + quote(a.signature_type)
         + ",\"catalogFile\":" + quote(a.catalog_file)
         + (a.catalog_evidence ? ",\"catalogEvidence\":" + catalog_json(*a.catalog_evidence) : "")
+        + (a.catalog_discovery ? ",\"catalogDiscovery\":" + discovery_json(*a.catalog_discovery) : "")
         + ",\"verification\":" + quote(a.verification.overall)
         + ",\"verificationResult\":" + verification(a.verification)
         + ",\"parseStatus\":" + quote(a.errors.empty() ? "ok" : a.signature_type == "unknown" ? "error" : "partial")
@@ -295,15 +303,23 @@ std::string to_text(const Analysis& a) {
     for (const auto& item : a.issues) out << "issue: " << issue(item) << '\n';
     for (const auto& warning : a.warnings) out << "warning: " << warning << '\n';
     for (const auto& error : a.errors) out << "error: " << error << '\n';
-    if (a.catalog_evidence) {
-        const auto& c = *a.catalog_evidence;
+    const auto print_catalog = [&](const CatalogEvidence& c) {
         out << "\n[Independent catalog evidence]\nfile: " << c.file
             << "\ndigestKind: " << c.digest_kind << "\nmemberSha256: " << c.member_sha256
             << "\nverification: " << c.verification.overall << '\n';
+        if (!c.legacy_member_sha1.empty()) out << "legacyMemberSha1: " << c.legacy_member_sha1 << '\n';
         for (const auto& item : c.issues) out << "catalog issue: " << issue(item) << '\n';
         for (const auto& warning : c.warnings) out << "catalog warning: " << warning << '\n';
         for (const auto& error : c.errors) out << "catalog error: " << error << '\n';
         for (const auto& message : c.verification.details) out << "catalog detail: " << message << '\n';
+    };
+    if (a.catalog_evidence) print_catalog(*a.catalog_evidence);
+    if (a.catalog_discovery) {
+        const auto& d = *a.catalog_discovery;
+        out << "\ncatalogDiscovery: " << d.status << "\nsource: " << d.source
+            << "\ncandidates: " << d.candidates.size() << '\n';
+        for (const auto& warning : d.warnings) out << "discovery warning: " << warning << '\n';
+        for (const auto& candidate : d.candidates) print_catalog(candidate);
     }
     return out.str();
 }

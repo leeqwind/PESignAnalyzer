@@ -15,7 +15,8 @@ void usage() {
               << "  --strict-timestamps         Enforce all Microsoft ESS references; implies --verify.\n"
               << "  --revocation <mode>         none, cache, online; implies --verify.\n"
               << "  -c, --catalog <file>        Catalog fallback.\n"
-              << "  --catalog-evidence <file>   Compare PE/script with catalog separately; implies --verify.\n"
+              << "  --catalog-evidence <file>   Verify a catalog separately; implies --verify.\n"
+              << "  --discover-catalog-evidence Verify all matching catalogs separately; implies --verify.\n"
               << "  --catalog-dir <directory>   Search catalogs recursively; repeatable.\n"
               << "  --embedded-only             Disable catalog fallback.\n"
               << "  --offline-roots <file>      Verify with self-signed PEM roots only, without downloads.\n"
@@ -35,7 +36,8 @@ void usage() {
 bool known_option(const std::string& argument) {
     static const char* const flags[] = {"--", "--json", "--batch", "--help", "-h", "/?", "--version",
         "-V", "--verify", "--strict-timestamps", "--embedded-only", "--no-system-roots", "--catalog",
-        "-c", "--catalog-dir", "--catalog-evidence", "--ca-file", "--ca-dir", "--crl-file", "--crl-dir", "--revocation-cache",
+        "-c", "--catalog-dir", "--catalog-evidence", "--discover-catalog-evidence",
+        "--ca-file", "--ca-dir", "--crl-file", "--crl-dir", "--revocation-cache",
         "--revocation", "--network-timeout", "--offline-roots", "--revoked-certificates"};
     for (const auto* flag : flags) if (argument == flag) return true;
     return argument.compare(0, 10, "--catalog=") == 0;
@@ -97,6 +99,10 @@ int run(int argc, Char** argv) {
             settings.verify = true;
         }
         else if (options && argument == "--embedded-only") settings.embedded_only = true;
+        else if (options && argument == "--discover-catalog-evidence") {
+            settings.discover_catalog_evidence = true;
+            settings.verify = true;
+        }
         else if (options && argument == "--no-system-roots") settings.use_system_roots = false;
         else if (options && (argument == "--catalog" || argument == "-c" ||
             argument == "--catalog-dir" || argument == "--catalog-evidence" || argument == "--ca-file" || argument == "--ca-dir" ||
@@ -147,6 +153,11 @@ int run(int argc, Char** argv) {
     if (!batch && paths.size() > 1) { std::cerr << "Error: use --batch for multiple files.\n"; return 2; }
     if (paths.empty()) {
         usage();
+        return 2;
+    }
+    if (settings.discover_catalog_evidence &&
+        (settings.embedded_only || !settings.catalog.empty() || !settings.catalog_evidence.empty())) {
+        std::cerr << "Error: --discover-catalog-evidence conflicts with --embedded-only, --catalog and --catalog-evidence.\n";
         return 2;
     }
     if (!settings.catalog_evidence.empty() &&

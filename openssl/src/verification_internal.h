@@ -52,8 +52,10 @@ void verify_pkcs7(const std::uint8_t* data, std::size_t size,
 
 bool catalog_within_limits(const std::vector<std::uint8_t>& bytes);
 bool catalog_content_valid(const std::uint8_t* data, std::size_t size);
-bool catalog_member_bound(const std::uint8_t* data, std::size_t size,
-                          const std::vector<std::uint8_t>& digest, bool flat);
+std::size_t catalog_member_matches(const std::uint8_t* data, std::size_t size,
+                                   const std::vector<std::uint8_t>& digest, CatalogMemberKind kind);
+constexpr std::size_t max_catalog_candidates = 64;
+std::vector<std::filesystem::path> system_catalogs(const AnalysisContext& options, CatalogDiscovery& discovery);
 bool catalog_content_contains(const std::uint8_t* data, std::size_t size,
     const std::vector<std::uint8_t>& digest);
 

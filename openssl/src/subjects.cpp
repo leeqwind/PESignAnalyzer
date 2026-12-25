@@ -82,7 +82,7 @@ bool analyze_subject(const Bytes& bytes, const std::string& filename, AnalysisCo
         }
         return true;
     };
-    if (!options.catalog.empty() || !options.catalog_directories.empty())
+    if (!options.catalog.empty() || (!options.catalog_directories.empty() && !options.discover_catalog_evidence))
         return fail("unsupported", "Catalog membership lookup requires a PE input");
     const auto* data = bytes.data();
     auto size = bytes.size();

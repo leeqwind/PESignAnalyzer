@@ -145,6 +145,7 @@ OpenSSL 子项目版本。仓库 tag 与 OpenSSL 子项目版本独立，例如 
 # 显式 Catalog 或指定目录查找
 .build/openssl-linux/PESignAnalyzerOpenSSL --verify --catalog package.cat sample.exe
 .build/openssl-linux/PESignAnalyzerOpenSSL --json --catalog-evidence package.cat sample.vbs
+.build/openssl-linux/PESignAnalyzerOpenSSL --json --discover-catalog-evidence --catalog-dir catalogs sample.exe
 .build/openssl-linux/PESignAnalyzerOpenSSL --verify --catalog-dir catalogs sample.exe
 
 # 在线检查，然后使用同一缓存离线检查
@@ -176,10 +177,33 @@ JSON 的 digestAlgorithm 和 embeddedDigest 元数据仍为空，验证结果由
 附加结果在 JSON 的 `catalogEvidence` 中，调用方需单独读取其 `verification`。
 即使目录有效，文件的内嵌签名也可能失败。目录缺失或无效也不改变主结果。
 
-对照模式限定 Microsoft v2 Catalog 中的 SHA-256 条目。PE 使用无重叠布局的
-Authenticode 摘要，脚本使用包括 BOM 和签名块在内的完整文件字节。要求唯一的成员标识、
+要自动查找并逐一验证候选项，使用 `--discover-catalog-evidence` 或
+`Options::discover_catalog_evidence`。Windows 默认按本次输入的摘要查询系统 Catalog
+数据库。所有平台均可用一个或多个 `--catalog-dir` 限定搜索目录，此时只递归查询指定目录。
+该选项隐含验证，与 `--embedded-only`、`--catalog`、`--catalog-evidence` 互斥。
+它关闭主结果的目录回退。没有直接签名时，主结果仍为 unsigned，退出码为 1。
+
+```powershell
+PESignAnalyzerOpenSSL.exe --strict-timestamps --discover-catalog-evidence --json sample.dll
+```
+
+`catalogDiscovery.source` 区分 windows 与 directories。列表 `catalogDiscovery.candidates`
+中每一项使用与 `catalogEvidence` 相同的字段，按目录文件路径排序。同一个路径只检查一次。
+搜索完成（complete）不代表签名有效，须分别读取每项的 verification。
+没有命中时为 no_match。遇到扫描限制、目录访问错误等情况时检查 partial 和 warnings。
+缺少系统查询接口时为 unavailable，无法计算对应成员摘要时为 unsupported。
+每个输入最多检查 64 份候选，目录递归扫描最多检查 100,000 个目录文件。
+系统索引和本地缓存仅提供线索。分析器重新读取候选并验证签名内容，不推测系统在其他 API
+中选择了哪份签名。直接验证、自动选择签名来源和显式目录验证可能产生不同结果。
+
+两种对照模式均要求 Microsoft v2 Catalog 中的 SHA-256 条目。PE 使用无重叠布局的
+Authenticode 摘要，有签名布局的 CAB 使用其格式摘要。脚本、MSI 系列和作为成员的
+CAT 使用完整文件字节，包括签名本身。要求唯一的成员标识、
 同一条目的唯一间接摘要以及文件计算值一致，并核对摘要算法和对象类型。
 目录签名、时间戳、证书链和吊销检查沿用本次验证选项。
+重复命中相同的成员条目也会拒绝。对仅有旧式 v1 PE 标签的候选，
+匹配后输出 `legacyMemberSha1` 供诊断，contentDigest 为 unsupported，不授予独立信任。
+这不改变已有的普通 PE 目录回退规则。
 
 带有 MD5 内容摘要的旧脚本仅重算摘要供诊断。摘要不符时记录 `image_digest_mismatch`，
 相符时 `contentDigest` 为 `unsupported`，两者均验证失败。无法重算时不推断摘要不符。
@@ -360,7 +384,7 @@ format_tests.cpp 覆盖安装包流和元数据、应用包 ZIP64 及块映射�
 | 源文件 | 职责 |
 |---|---|
 | pe_reader.cpp / pkcs7_parser.cpp | 有界 PE 和签名元数据 |
-| digest.cpp / catalog.cpp | PE 摘要、CTL 成员、Catalog 查找 |
+| digest.cpp / catalog.cpp / system_catalogs.cpp | PE 摘要、CTL 成员、Catalog 查找 |
 | subjects.cpp / scripts.cpp | 格式识别、WIM、CAB、脚本和 RDP |
 | installer.cpp | MSI 复合文件、签名流和扩展元数据 |
 | package_zip.cpp / package.cpp | AppX/MSIX 容器、块映射和包摘要 |
@@ -414,8 +438,15 @@ For an independent comparison, `--catalog-evidence file.cat` implies verificatio
 and disables fallback. Only the direct file result determines the exit code.
 Read `catalogEvidence.verification` separately. The comparison requires a unique
 Microsoft v2 SHA-256 identifier and matching typed indirect data in the same entry.
-It covers the PE Authenticode digest or the entire script file, including the
-signature block, and applies the same trust, timestamp and revocation settings.
+The member digest covers the PE Authenticode stream, the signed CAB layout,
+or the whole file for scripts, installers and standalone catalogs. A matching
+legacy v1 PE SHA-1 tag is diagnostic only. Duplicate identifiers fail verification.
+Use `--discover-catalog-evidence` for independent verification of all candidates
+from the Windows catalog database or from explicit `--catalog-dir` locations.
+It implies verification, disables primary fallback and preserves the direct exit
+code. Inspect `catalogDiscovery.status` for search completeness and each
+`catalogDiscovery.candidates[].verification` for its own verdict. The same trust,
+timestamp and revocation settings apply throughout.
 Embedded script MD5 digests are recomputed for diagnosis only. A measured
 mismatch is invalid and even a match remains unsupported.
 It supports embedded/catalog signatures, multiple/nested signers, image integrity,

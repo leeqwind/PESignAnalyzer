@@ -72,7 +72,7 @@ std::vector<std::vector<std::uint8_t>> candidate_digests(const std::vector<std::
     return digests;
 }
 bool visit_members(View encoded, const pesign_catalog::VisitMember& visit,
-                   View target = {}, bool flat = false);
+                   View target = {}, CatalogMemberKind kind = CatalogMemberKind::pe);
 
 bool read_members(const std::vector<std::uint8_t>& catalog, const pesign_catalog::VisitMember& visit) {
     if (catalog.empty()) return false;
@@ -111,50 +111,68 @@ std::vector<std::filesystem::path> search_directories(const Options& options, bo
 #endif
     return directories;
 }
-std::filesystem::path discover(const std::vector<std::uint8_t>& pe,
-    const AnalysisContext& options, bool has_file, Analysis& result, std::vector<std::uint8_t>& matched) {
-    auto directories = search_directories(options, has_file);
-    if (directories.empty()) return {};
-    std::vector<std::vector<std::uint8_t>> digests;
-    try {
-        digests = candidate_digests(pe, options);
-    } catch (const ParseError& error) {
-        result.warnings.push_back(std::string("Catalog lookup skipped: ") + error.what());
-        return {};
-    }
+template<class Match>
+void scan_directories(const std::vector<std::filesystem::path>& directories,
+                      const std::vector<std::vector<std::uint8_t>>& digests,
+                      std::vector<std::string>& warnings, std::vector<std::string>& errors,
+                      bool report_skipped, Match match) {
     std::set<std::filesystem::path> seen;
     std::size_t inspected = 0;
     for (const auto& directory : directories) {
         std::error_code error;
-        std::filesystem::recursive_directory_iterator iterator(directory,
-            std::filesystem::directory_options::skip_permission_denied, error), end;
-        if (error) {result.warnings.push_back("Cannot read catalog directory: " + utf8(directory)); continue;}
+        const auto flags = report_skipped ? std::filesystem::directory_options::none :
+                                           std::filesystem::directory_options::skip_permission_denied;
+        std::filesystem::recursive_directory_iterator iterator(directory, flags, error), end;
+        if (error) {warnings.push_back("Cannot read catalog directory: " + utf8(directory)); continue;}
         for (; iterator != end; iterator.increment(error)) {
-            if (error) {error.clear(); continue;}
-            if (!iterator->is_regular_file(error) || error) {error.clear(); continue;}
+            if (error) break;
+            if (!iterator->is_regular_file(error)) {
+                if (error && report_skipped && warnings.size() < 32)
+                    warnings.push_back("Cannot inspect catalog path: " + utf8(iterator->path()));
+                error.clear();
+                continue;
+            }
             auto extension = utf8(iterator->path().extension());
             std::transform(extension.begin(), extension.end(), extension.begin(),
                 [](unsigned char byte) {return static_cast<char>(std::tolower(byte));});
             if (extension != ".cat" || !seen.insert(iterator->path()).second) continue;
-            if (++inspected > 100000) {result.errors.push_back("Catalog scan exceeds 100000-file limit"); return {};}
+            if (++inspected > 100000) {errors.push_back("Catalog scan exceeds 100000-file limit"); return;}
             try {
                 static pesign_catalog::Index index;
                 std::vector<std::uint8_t> payload;
                 const auto& path = iterator->path();
                 const bool possible = index.candidate(path.native(), digests, [&](const pesign_catalog::VisitMember& visit) {
                     payload = read_file(path, max_catalog_bytes);
-                    return read_members(payload, visit);
+                    return catalog_within_limits(payload) && read_members(payload, visit);
                 });
                 if (!possible) continue;
                 if (payload.empty()) payload = read_file(path, max_catalog_bytes);
-                if (contains_digest(payload, digests)) {
-                    matched = std::move(payload);
-                    return path;
-                }
-            } catch (const ParseError&) { /* An unrelated malformed catalog is not a match. */ }
+                if (catalog_within_limits(payload) && contains_digest(payload, digests) &&
+                    !match(path, std::move(payload))) return;
+            } catch (const ParseError& ex) {
+                if (report_skipped && warnings.size() < 32) warnings.push_back(ex.what());
+            }
         }
+        if (error && report_skipped) warnings.push_back("Catalog traversal interrupted: " + utf8(directory));
     }
-    return {};
+}
+
+std::filesystem::path discover(const std::vector<std::uint8_t>& pe,
+    const AnalysisContext& options, bool has_file, Analysis& result, std::vector<std::uint8_t>& matched) {
+    const auto directories = search_directories(options, has_file);
+    if (directories.empty()) return {};
+    std::filesystem::path found;
+    try {
+        scan_directories(directories, candidate_digests(pe, options), result.warnings, result.errors, false,
+            [&](const auto& path, auto&& payload) {
+                found = path;
+                matched = std::move(payload);
+                return false;
+            });
+    } catch (const ParseError& error) {
+        result.warnings.push_back(std::string("Catalog lookup skipped: ") + error.what());
+    }
+    return found;
 }
 
 bool pair_fields(View input, Element& first, Element& second) {
@@ -169,7 +187,10 @@ bool absent_or_null(View algorithm, std::size_t pos) {
 }
 
 // Require a unique SpcIndirectDataContent in the same CTL entry as the tag.
-View indirect_member(View attributes, bool flat, bool sha256) {
+View indirect_member(View attributes, CatalogMemberKind kind, bool sha256) {
+    const auto subject_oid = kind == CatalogMemberKind::pe ? "1.3.6.1.4.1.311.2.1.15" :
+                             kind == CatalogMemberKind::cab ? "1.3.6.1.4.1.311.2.1.28" : "1.3.6.1.4.1.311.2.1.25";
+    const unsigned subject_tag = kind == CatalogMemberKind::pe ? 0x30 : kind == CatalogMemberKind::cab ? 0xa1 : 0xa2;
     std::size_t pos = 0, count = 0;
     View digest;
     while (pos < attributes.size) {
@@ -184,10 +205,15 @@ View indirect_member(View attributes, bool flat, bool sha256) {
         if (digest.data || !next(values.body, offset, indirect) || offset != values.body.size ||
             indirect.tag != 0x30 || !pair_fields(indirect.body, subject, info) ||
             subject.tag != 0x30 || !pair_fields(subject.body, image_type, image) ||
-            oid(image_type) != (flat ? "1.3.6.1.4.1.311.2.1.25" : "1.3.6.1.4.1.311.2.1.15") ||
-            image.tag != (flat ? 0xa2u : 0x30u) ||
+            oid(image_type) != subject_oid || image.tag != subject_tag ||
             info.tag != 0x30 || !pair_fields(info.body, algorithm, hash) ||
             algorithm.tag != 0x30 || hash.tag != 4 || hash.body.size != (sha256 ? 32u : 20u)) return {};
+        if (kind == CatalogMemberKind::cab) {
+            // The CAB SpcLink is a serialized moniker, not a PE image or flat-file link.
+            Element class_id, serialized;
+            if (!pair_fields(image.body, class_id, serialized) || class_id.tag != 4 ||
+                class_id.body.size != 16 || serialized.tag != 4 || !serialized.body.size) return {};
+        }
         Element hash_oid;
         offset = 0;
         if (!next(algorithm.body, offset, hash_oid) || oid(hash_oid) != (sha256 ? sha256_oid : "1.3.14.3.2.26") ||
@@ -200,7 +226,7 @@ View indirect_member(View attributes, bool flat, bool sha256) {
 // A Microsoft v1 PE member can use a NUL-terminated UTF-16LE SHA-1 tag.
 View legacy_pe_member(View tag, View attributes) {
     if (tag.size != 82 || tag.data[80] || tag.data[81]) return {};
-    const auto digest = indirect_member(attributes, false, false);
+    const auto digest = indirect_member(attributes, CatalogMemberKind::pe, false);
     if (!digest.data) return {};
     constexpr char hex[] = "0123456789ABCDEF";
     for (std::size_t i = 0; i < 40; ++i) {
@@ -212,7 +238,7 @@ View legacy_pe_member(View tag, View attributes) {
     return digest;
 }
 
-bool visit_members(View encoded, const pesign_catalog::VisitMember& visit, View target, bool flat) {
+bool visit_members(View encoded, const pesign_catalog::VisitMember& visit, View target, CatalogMemberKind kind) {
     if (!encoded.data || !encoded.size) return false;
     Element root, field;
     std::size_t cursor = 0;
@@ -241,10 +267,11 @@ bool visit_members(View encoded, const pesign_catalog::VisitMember& visit, View 
     std::size_t algorithm_cursor = 0;
     if (!next(field.body, algorithm_cursor, algorithm_oid)) return false;
     const auto algorithm = oid(algorithm_oid);
-    if (target.data && (!microsoft_list || algorithm != "1.3.6.1.4.1.311.12.1.3" ||
+    if (target.size == 32 && (!microsoft_list || algorithm != "1.3.6.1.4.1.311.12.1.3" ||
                         !absent_or_null(field.body, algorithm_cursor))) return false;
     const bool legacy_tags = microsoft_list && algorithm == "1.3.6.1.4.1.311.12.1.2" &&
                              absent_or_null(field.body, algorithm_cursor);
+    if (target.size == 20 && (!legacy_tags || kind != CatalogMemberKind::pe)) return false;
     // Microsoft catalogs use catalog-list-member algorithms, rather than a
     // hash OID. Their entries may mix SHA-1 and SHA-256 subject identifiers.
     const bool catalog_algorithm = algorithm == "1.3.6.1.4.1.311.12.1.2" ||
@@ -269,9 +296,14 @@ bool visit_members(View encoded, const pesign_catalog::VisitMember& visit, View 
             (!next(entry.body, entry_cursor, attributes) || attributes.tag != 0x31 ||
              entry_cursor != entry.body.size)) return false;
         const auto size = identifier.body.size;
-        if (target.data) {
+        if (target.size == 20) {
+            const auto hash = legacy_pe_member(identifier.body, attributes.body);
+            if (hash.data && std::equal(target.data, target.data + 20, hash.data)) visit(hash.data, hash.size);
+            continue;
+        }
+        if (target.size == 32) {
             if (size != target.size || !std::equal(target.data, target.data + size, identifier.body.data)) continue;
-            const auto hash = indirect_member(attributes.body, flat, true);
+            const auto hash = indirect_member(attributes.body, kind, true);
             if (!hash.data || hash.size != size || !std::equal(target.data, target.data + size, hash.data)) return false;
             visit(hash.data, size);
             continue;
@@ -319,12 +351,12 @@ bool catalog_content_valid(const std::uint8_t* data, std::size_t size) {
     return visit_members({data, size}, [](const std::uint8_t*, std::size_t) {});
 }
 
-bool catalog_member_bound(const std::uint8_t* data, std::size_t size,
-                          const std::vector<std::uint8_t>& digest, bool flat) {
-    if (digest.size() != 32) return false;
+std::size_t catalog_member_matches(const std::uint8_t* data, std::size_t size,
+                                   const std::vector<std::uint8_t>& digest, CatalogMemberKind kind) {
+    if (digest.size() != 32 && digest.size() != 20) return 0;
     std::size_t matches = 0;
     return visit_members({data, size}, [&](const std::uint8_t*, std::size_t) { ++matches; },
-                         {digest.data(), digest.size()}, flat) && matches == 1;
+                         {digest.data(), digest.size()}, kind) ? matches : 0;
 }
 
 bool catalog_content_contains(const std::uint8_t* data, std::size_t size,
@@ -337,24 +369,38 @@ bool catalog_content_contains(const std::uint8_t* data, std::size_t size,
 }
 
 namespace {
-CatalogEvidence compare_catalog(const std::vector<std::uint8_t>& bytes, AnalysisContext& options) {
+void prepare_catalog_member(const std::vector<std::uint8_t>& bytes, AnalysisContext& options) {
+    if (options.subject == "pe" && !options.allow_overlap) {
+        options.catalog_member_kind = CatalogMemberKind::pe;
+        options.catalog_member_sha256 = options.digest(bytes, sha256_oid);
+        try {
+            options.catalog_member_sha1 = options.digest(bytes, "1.3.14.3.2.26");
+        } catch (const ParseError&) {
+            // Legacy diagnostics may be disabled by the active provider.
+        }
+    } else if (options.subject == "cab" && options.cab_end >= 60 && options.cab_end <= bytes.size()) {
+        options.catalog_member_kind = CatalogMemberKind::cab;
+        options.catalog_member_sha256 = options.digest(bytes, sha256_oid);
+    } else if (options.subject == "script" || options.subject == "catalog" || options.subject == "installer") {
+        // Flat entries authenticate the original bytes, including embedded signatures.
+        options.catalog_member_kind = CatalogMemberKind::flat;
+        options.catalog_member_sha256 = formats::hash(EVP_sha256(), bytes);
+    } else {
+        throw ParseError("Catalog evidence unavailable for this subject or layout");
+    }
+}
+
+CatalogEvidence compare_catalog(const std::vector<std::uint8_t>& bytes, const AnalysisContext& options,
+                                const std::filesystem::path& path) {
     CatalogEvidence evidence;
-    evidence.file = utf8(options.catalog_evidence);
+    evidence.file = utf8(path);
+    evidence.digest_kind = options.catalog_member_kind == CatalogMemberKind::pe ? "authenticode" :
+                           options.catalog_member_kind == CatalogMemberKind::cab ? "cab" : "flat";
+    evidence.member_sha256 = hex_bytes(options.catalog_member_sha256);
     Analysis catalog;
     catalog.subject = "catalog";
     try {
-        if (options.subject == "pe" && !options.allow_overlap) {
-            evidence.digest_kind = "authenticode";
-            options.catalog_member_sha256 = options.digest(bytes, sha256_oid);
-        } else if (options.subject == "script") {
-            // Flat catalog members cover the entire file, including the embedded signature block.
-            evidence.digest_kind = "flat";
-            options.catalog_member_sha256 = formats::hash(EVP_sha256(), bytes);
-        } else {
-            throw ParseError("Catalog comparison requires a non-overlapping PE image or a script");
-        }
-        evidence.member_sha256 = hex_bytes(options.catalog_member_sha256);
-        const auto payload = read_file(options.catalog_evidence, max_catalog_bytes);
+        const auto payload = read_file(path, max_catalog_bytes);
         if (!catalog_within_limits(payload)) throw ParseError("Catalog exceeds signature limits");
         parse_pkcs7(payload.data(), payload.size(), 0, catalog, &options);
         if (!catalog.signatures.empty())
@@ -363,6 +409,8 @@ CatalogEvidence compare_catalog(const std::vector<std::uint8_t>& bytes, Analysis
         catalog.errors.push_back(error.what());
     }
     summarize(catalog, true);
+    if (catalog.verification.content_digest == "unsupported")
+        evidence.legacy_member_sha1 = hex_bytes(options.catalog_member_sha1);
     evidence.verification = std::move(catalog.verification);
     evidence.signatures = std::move(catalog.signatures);
     evidence.issues = std::move(catalog.issues);
@@ -370,12 +418,63 @@ CatalogEvidence compare_catalog(const std::vector<std::uint8_t>& bytes, Analysis
     evidence.errors = std::move(catalog.errors);
     return evidence;
 }
+
+void collect_evidence(const std::vector<std::uint8_t>& bytes, AnalysisContext& options, Analysis& result) {
+    if (!options.catalog_evidence.empty()) {
+        try {
+            prepare_catalog_member(bytes, options);
+            result.catalog_evidence = compare_catalog(bytes, options, options.catalog_evidence);
+        } catch (const ParseError& error) {
+            auto& evidence = result.catalog_evidence.emplace();
+            evidence.file = utf8(options.catalog_evidence);
+            evidence.verification.overall = "invalid";
+            evidence.errors.push_back(error.what());
+        }
+        return;
+    }
+    if (!options.discover_catalog_evidence) return;
+    auto& discovery = result.catalog_discovery.emplace();
+    discovery.source = options.catalog_directories.empty() ? "windows" : "directories";
+    try {
+        prepare_catalog_member(bytes, options);
+    } catch (const ParseError& error) {
+        discovery.status = "unsupported";
+        discovery.warnings.push_back(error.what());
+        return;
+    }
+    std::vector<std::filesystem::path> paths;
+    if (options.catalog_directories.empty()) {
+        paths = system_catalogs(options, discovery);
+    } else {
+        std::vector<std::vector<std::uint8_t>> digests{options.catalog_member_sha256};
+        if (!options.catalog_member_sha1.empty()) digests.push_back(options.catalog_member_sha1);
+        scan_directories(options.catalog_directories, digests, discovery.warnings, discovery.warnings, true,
+            [&](const auto& path, auto&&) {
+                if (paths.size() >= max_catalog_candidates) {
+                    discovery.warnings.push_back("Catalog candidate limit reached");
+                    return false;
+                }
+                paths.push_back(path);
+                return true;
+            });
+        std::sort(paths.begin(), paths.end());
+        if (!discovery.warnings.empty()) discovery.status = "partial";
+    }
+    // Reload each candidate and recheck membership in the exact signed bytes.
+    // Never trust a prefix hit, a cached match or a Windows database entry.
+    for (const auto& path : paths) discovery.candidates.push_back(compare_catalog(bytes, options, path));
+    if (discovery.status.empty()) discovery.status = paths.empty() ? "no_match" : "complete";
+}
 } // namespace
 
 Analysis analyze_with_options(const std::vector<std::uint8_t>& bytes,
     const std::filesystem::path& file, const Options& settings) {
     AnalysisContext options(settings);
-    if (!options.catalog_evidence.empty()) {
+    if (options.discover_catalog_evidence) {
+        if (options.embedded_only || !options.catalog.empty() || !options.catalog_evidence.empty())
+            throw ParseError("discover_catalog_evidence conflicts with embedded_only, catalog and catalog_evidence");
+        options.verify = true;
+    } else if (!options.catalog_evidence.empty()) {
         if (options.embedded_only || !options.catalog.empty() || !options.catalog_directories.empty())
             throw ParseError("catalog_evidence conflicts with embedded_only and catalog fallback");
         options.embedded_only = true;
@@ -390,7 +489,7 @@ Analysis analyze_with_options(const std::vector<std::uint8_t>& bytes,
     const bool verify = options.verify || options.strict_timestamps || options.revocation != RevocationMode::none;
     const auto finish = [&] {
         summarize(result, verify);
-        if (!options.catalog_evidence.empty()) result.catalog_evidence = compare_catalog(bytes, options);
+        collect_evidence(bytes, options, result);
     };
     if (analyze_subject(bytes, file.empty() ? options.filename_hint : utf8(file), options, result, verify, true)) {
         result.file = utf8(file);
@@ -413,7 +512,8 @@ Analysis analyze_with_options(const std::vector<std::uint8_t>& bytes,
                         record.length - 8, i, bytes, options, result, false);
             }
         }
-    } else if (result.errors.empty() && result.issues.empty() && !options.embedded_only) {
+    } else if (result.errors.empty() && result.issues.empty() && !options.embedded_only &&
+               !options.discover_catalog_evidence) {
         auto catalog = options.catalog;
         std::vector<std::uint8_t> payload;
         if (catalog.empty()) catalog = discover(bytes, options, !file.empty(), result, payload);

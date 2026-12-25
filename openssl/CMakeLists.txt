@@ -18,6 +18,7 @@ add_library(pesign_openssl STATIC
     src/report.cpp
     src/digest.cpp
     src/catalog.cpp
+    src/system_catalogs.cpp
     src/verification.cpp
     src/timing_certificate.cpp
     src/trust.cpp
@@ -33,7 +34,7 @@ target_include_directories(pesign_openssl
 target_link_libraries(pesign_openssl PUBLIC OpenSSL::Crypto CURL::libcurl)
 target_link_libraries(pesign_openssl PRIVATE ZLIB::ZLIB EXPAT::EXPAT)
 if(WIN32)
-    target_link_libraries(pesign_openssl PUBLIC Crypt32)
+    target_link_libraries(pesign_openssl PUBLIC Crypt32 PRIVATE wintrust)
     if(VCPKG_TARGET_TRIPLET MATCHES "-static($|-)")
         target_compile_definitions(pesign_openssl PRIVATE XML_STATIC)
     endif()

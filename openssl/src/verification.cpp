@@ -689,14 +689,25 @@ std::string content_verification(PKCS7* p7, Signature& signature, Bytes encoded,
                                   const std::vector<std::uint8_t>& pe, const AnalysisContext& options, bool catalog, Verification& output) {
     if (options.subject == "remote_desktop")
         return signature.content_type == "1.2.840.113549.1.7.1" && !options.detached.empty() ? "valid" : "invalid";
-    if (options.subject == "catalog")
+    if (!catalog && options.subject == "catalog")
         return signature.content_type == ctl_oid && catalog_content_valid(encoded.data, encoded.size) ? "valid" : "invalid";
     if (catalog) {
         if (signature.content_type != ctl_oid) { detail(output, "Catalog content type is not Microsoft CTL"); return "invalid"; }
-        if (!options.catalog_evidence.empty()) {
+        if (!options.catalog_evidence.empty() || options.discover_catalog_evidence) {
             signature.computed_digest = hex_bytes(options.catalog_member_sha256);
-            if (catalog_member_bound(encoded.data, encoded.size, options.catalog_member_sha256,
-                                     options.subject == "script")) return "valid";
+            const auto matches = catalog_member_matches(encoded.data, encoded.size, options.catalog_member_sha256,
+                                                        options.catalog_member_kind);
+            if (matches == 1) return "valid";
+            if (matches > 1) {
+                detail(output, "Duplicate SHA-256 catalog member entries: " + std::to_string(matches));
+                return "error";
+            }
+            if (catalog_member_matches(encoded.data, encoded.size, options.catalog_member_sha1,
+                                       options.catalog_member_kind) == 1) {
+                signature.computed_digest = hex_bytes(options.catalog_member_sha1);
+                detail(output, "Legacy v1 PE SHA-1 member matches (diagnostic only, SHA-256 binding required)");
+                return "unsupported";
+            }
             detail(output, "Catalog lacks a unique SHA-256 member with matching subject and indirect digest");
             return "invalid";
         }

@@ -32,6 +32,8 @@ struct SubjectData {
     std::string binding_error;
     std::size_t package_hash_size = 0;
 };
+enum class CatalogMemberKind { pe, flat, cab };
+
 struct AnalysisContext : Options {
     explicit AnalysisContext(const Options& options) : Options(options) {}
     mutable std::array<std::shared_ptr<TrustSources>, 3> trust;
@@ -40,6 +42,8 @@ struct AnalysisContext : Options {
     std::set<std::string> revoked;
     std::vector<std::uint8_t> detached;
     std::vector<std::uint8_t> catalog_member_sha256;
+    std::vector<std::uint8_t> catalog_member_sha1;
+    CatalogMemberKind catalog_member_kind = CatalogMemberKind::pe;
     SubjectData format;
     std::string subject = "pe";
     std::size_t wim_end = 0, cab_end = 0;

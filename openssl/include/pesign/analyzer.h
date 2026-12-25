@@ -66,6 +66,7 @@ struct Options {
     std::filesystem::path revoked_certificates; // Local signer SHA-1/SHA-256 list.
     std::string filename_hint; // Extension hint for analyze_bytes (e.g. "sample.msi").
     std::filesystem::path catalog_evidence; // Compare independently with a signed SHA-256 catalog member.
+    bool discover_catalog_evidence = false; // Enumerate independently, using catalog_directories or Windows.
 };
 
 struct Verification {
@@ -161,6 +162,14 @@ struct CatalogEvidence {
     std::vector<Issue> issues;
     std::vector<std::string> warnings;
     std::vector<std::string> errors;
+    std::string legacy_member_sha1; // Validated v1 reference, diagnostic only.
+};
+
+struct CatalogDiscovery {
+    std::string source; // windows or directories
+    std::string status; // complete, no_match, partial, unavailable or unsupported
+    std::vector<CatalogEvidence> candidates;
+    std::vector<std::string> warnings;
 };
 
 struct Analysis {
@@ -183,6 +192,7 @@ struct Analysis {
     std::string authentihash_sha256; // Strict PE layout only, including unsigned images.
     std::vector<Issue> issues;
     std::optional<CatalogEvidence> catalog_evidence;
+    std::optional<CatalogDiscovery> catalog_discovery;
 };
 
 // Metadata fields are declarations; verification verdicts are separate and

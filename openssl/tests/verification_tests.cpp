@@ -1627,6 +1627,101 @@ int run(int argc, Char** argv) {
                 opts.catalog_evidence = fixtures.directory / "missing.cat";
                 reject();
             }},
+            {"Independent catalog discovery retains all candidates and isolates verdicts", [&] {
+                auto opts = options(fixtures);
+                opts.verify = false;
+                opts.discover_catalog_evidence = true;
+                const auto dir = fixtures.directory / "evidence";
+                std::filesystem::create_directories(dir / "sub");
+                opts.catalog_directories = {dir, dir};
+                auto bad = fixtures.signature();
+                sk_PKCS7_SIGNER_INFO_value(bad->d.sign->signer_info, 0)->enc_digest->data[0] ^= 1;
+                const auto file = attach(image(), bad.get());
+                const auto digest = image_hash(image());
+                const auto attr = tlv(0x30, concat(oid("1.3.6.1.4.1.311.2.1.4"),
+                                                    tlv(0x31, indirect_data(digest))));
+                const auto save = [&](const char* name, std::vector<Bytes> ids, bool corrupt = false) {
+                    auto cat = signed_catalog(fixtures, microsoft_ctl(ids, true, attr));
+                    if (corrupt) sk_PKCS7_SIGNER_INFO_value(cat->d.sign->signer_info, 0)->enc_digest->data[0] ^= 1;
+                    write(dir / name, der(cat.get(), i2d_PKCS7));
+                };
+                auto near = digest;
+                near.back() ^= 1; // Same index prefix, different full identifier.
+                save("unrelated.cat", {near});
+                require(pesign::analyze_bytes(file, opts).catalog_discovery.value().status == "no_match",
+                        "prefix hit returned a nonmember");
+                save("a.cat", {digest}, true);
+                save("b.cat", {digest, digest, digest});
+                save("sub/c.CAT", {digest});
+                for (bool strict : {false, true}) {
+                    opts.strict_timestamps = strict;
+                    const auto r = pesign::analyze_bytes(file, opts);
+                    require(first(r).signature_value == "invalid" && r.verification.overall == "invalid" &&
+                            r.signature_type == "embedded" && r.catalog_file.empty() && !r.catalog_evidence,
+                            "catalog result replaced the primary signature");
+                    const auto& d = r.catalog_discovery.value();
+                    require(d.source == "directories" && d.status == "complete" && d.candidates.size() == 3,
+                            "incomplete or duplicate discovery");
+                    const auto& duplicate = d.candidates.at(1).verification;
+                    require(d.candidates.at(0).verification.signature_value == "invalid" &&
+                            duplicate.overall == "invalid" && duplicate.content_digest == "error" &&
+                            !duplicate.details.empty() && duplicate.details.front().find("entries: 3") != std::string::npos &&
+                            d.candidates.at(2).verification.overall == "valid", "candidates not verified independently");
+                    require(pesign::to_json(r).find("\"catalogDiscovery\":{") != std::string::npos &&
+                            pesign::to_text(r).find("candidates: 3") != std::string::npos, "discovery output missing");
+                }
+                const auto bare = pesign::analyze_bytes(image(), opts);
+                require(bare.status == "unsigned" && bare.signatures.empty() &&
+                        bare.catalog_discovery.value().candidates.size() == 3, "unexpected unsigned PE fallback");
+                save("sub/c.CAT", {near});
+                opts.catalog_directories.push_back(dir / "missing");
+                const auto partial = pesign::analyze_bytes(file, opts);
+                require(partial.catalog_discovery.value().status == "partial" &&
+                        partial.catalog_discovery->candidates.size() == 2, "stale candidate or unreported scan error");
+            }},
+            {"Catalog subjects require typed flat or cabinet member binding", [&] {
+                auto opts = options(fixtures);
+                opts.strict_timestamps = true;
+                opts.catalog_evidence = fixtures.directory / "outer.cat";
+                const auto save = [&](const Bytes& digest, const char* type, const Bytes& link) {
+                    const auto subject = tlv(0x30, concat(oid(type), link));
+                    const auto alg = tlv(0x30, concat(oid("2.16.840.1.101.3.4.2.1"), Bytes{5, 0}));
+                    const auto info = tlv(0x30, concat(alg, tlv(4, digest)));
+                    const auto attr = tlv(0x30, concat(oid("1.3.6.1.4.1.311.2.1.4"),
+                        tlv(0x31, tlv(0x30, concat(subject, info)))));
+                    auto cat = signed_catalog(fixtures, microsoft_ctl({digest}, true, attr));
+                    write(opts.catalog_evidence, der(cat.get(), i2d_PKCS7));
+                };
+                const auto flat = "1.3.6.1.4.1.311.2.1.25";
+                const auto cabinet = "1.3.6.1.4.1.311.2.1.28";
+                const Bytes link{0xa2, 2, 0x80, 0};
+                opts.filename_hint = "nested.cat";
+                const auto inner = der(signed_catalog(fixtures, microsoft_ctl({image_hash(image())}, true)).get(), i2d_PKCS7);
+                save(hash(inner), flat, link);
+                const auto nested = pesign::analyze_bytes(inner, opts);
+                require(nested.verification.overall == "valid" &&
+                        nested.catalog_evidence.value().verification.overall == "valid", "flat catalog member");
+                save(Bytes(32, 9), flat, link);
+                require(pesign::analyze_bytes(inner, opts).catalog_evidence.value().verification.overall == "invalid",
+                        "standalone CTL verification bypassed membership");
+                const auto cab = signed_cab(fixtures);
+                const auto digest = pesign::analyze_bytes(cab, options(fixtures)).signatures.at(0).computed_digest;
+                Bytes stream(cab.begin(), cab.begin() + 4);
+                stream.insert(stream.end(), cab.begin() + 8, cab.begin() + 34);
+                stream.insert(stream.end(), cab.begin() + 56, cab.begin() + 80);
+                const auto moniker = tlv(0xa1, concat(tlv(4, Bytes(16, 1)), tlv(4, Bytes{1, 2})));
+                save(hash(stream), cabinet, moniker);
+                const auto r = pesign::analyze_bytes(cab, opts);
+                require(r.catalog_evidence.value().verification.overall == "valid" &&
+                        r.catalog_evidence->member_sha256 == digest && r.catalog_evidence->digest_kind == "cab",
+                        "cabinet did not use the verified CAB layout");
+                save(hash(stream), flat, link);
+                require(pesign::analyze_bytes(cab, opts).catalog_evidence.value().verification.overall == "invalid",
+                        "CAB accepted a flat subject");
+                save(hash(stream), cabinet, tlv(0xa1, Bytes{}));
+                require(pesign::analyze_bytes(cab, opts).catalog_evidence.value().verification.overall == "invalid",
+                        "CAB accepted a malformed subject link");
+            }},
             {"Legacy catalog members require matching UTF-16 tag and signed PE indirect data", [&] {
                 auto opts = options(fixtures);
                 opts.strict_timestamps = true;
@@ -1660,6 +1755,13 @@ int run(int argc, Char** argv) {
                         std::filesystem::create_directories(discovery.catalog_directories.front());
                         write(discovery.catalog_directories.front() / "old.cat", der(p7.get(), i2d_PKCS7));
                         valid(pesign::analyze_bytes(image(), discovery), "legacy catalog discovery");
+                        discovery.discover_catalog_evidence = true;
+                        const auto report = pesign::analyze_bytes(image(), discovery);
+                        const auto& candidate = report.catalog_discovery.value().candidates.at(0);
+                        require(report.status == "unsigned" && candidate.legacy_member_sha1 == hex &&
+                                candidate.verification.cms_signature == "valid" &&
+                                candidate.verification.content_digest == "unsupported" &&
+                                candidate.verification.overall == "invalid", "legacy member granted independent trust");
                     }
                 };
                 check(tag, attr, true);
