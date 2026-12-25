@@ -19,6 +19,7 @@ add_library(pesign_openssl STATIC
     src/digest.cpp
     src/catalog.cpp
     src/system_catalogs.cpp
+    src/windows_source.cpp
     src/verification.cpp
     src/timing_certificate.cpp
     src/trust.cpp

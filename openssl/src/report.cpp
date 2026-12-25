@@ -129,6 +129,7 @@ std::string signer(const Signer& s) {
         + ",\"issuerCommonName\":" + quote(s.issuer_common_name)
         + ",\"certificateSha1\":" + quote(s.certificate_sha1)
         + ",\"certificateSha256\":" + quote(s.certificate_sha256)
+        + (s.signature_value_sha256.empty() ? "" : ",\"signatureValueSha256\":" + quote(s.signature_value_sha256))
         + ",\"certificateIndex\":" + std::to_string(s.certificate_index)
         + ",\"timestamps\":" + array(s.timestamps, timestamp)
         + ",\"certificateChain\":" + certificate_chain(s.certificate_chain)
@@ -199,6 +200,10 @@ static std::string catalog_json(const CatalogEvidence& c) {
     return "{\"file\":" + quote(c.file) + ",\"digestKind\":" + quote(c.digest_kind)
         + ",\"memberSha256\":" + quote(c.member_sha256)
         + ",\"catalogVerification\":" + quote(c.catalog_verification)
+        + ",\"catalogSha256\":" + quote(c.catalog_sha256)
+        + ",\"catalogSize\":" + std::to_string(c.catalog_size)
+        + (c.windows_sha256_rank ? ",\"windowsSha256Rank\":" + std::to_string(c.windows_sha256_rank) : "")
+        + (c.windows_sha1_rank ? ",\"windowsSha1Rank\":" + std::to_string(c.windows_sha1_rank) : "")
         + (c.legacy_member_sha1.empty() ? "" : ",\"legacyMemberSha1\":" + quote(c.legacy_member_sha1))
         + ",\"verification\":" + quote(c.verification.overall)
         + ",\"verificationResult\":" + verification(c.verification)
@@ -208,8 +213,17 @@ static std::string catalog_json(const CatalogEvidence& c) {
         + ",\"errors\":" + array(c.errors, quote) + "}";
 }
 
+static std::string source_json(const WindowsSignatureSource& s) {
+    return "{\"kind\":" + quote(s.kind) + ",\"status\":" + quote(s.status)
+        + ",\"signerSha256\":" + quote(s.signer_sha256)
+        + ",\"signatureValueSha256\":" + quote(s.signature_value_sha256)
+        + ",\"matchingCandidates\":" + array(s.matching_candidates, [](std::size_t i) { return std::to_string(i); })
+        + ",\"diagnostic\":" + quote(s.diagnostic) + "}";
+}
+
 static std::string discovery_json(const CatalogDiscovery& d) {
     return "{\"source\":" + quote(d.source) + ",\"status\":" + quote(d.status)
+        + (d.windows_source ? ",\"windowsSource\":" + source_json(*d.windows_source) : "")
         + ",\"candidates\":" + array(d.candidates, catalog_json)
         + ",\"warnings\":" + array(d.warnings, quote) + "}";
 }
@@ -316,7 +330,10 @@ std::string to_text(const Analysis& a) {
         out << "\n[Independent catalog evidence]\nfile: " << c.file
             << "\ndigestKind: " << c.digest_kind << "\nmemberSha256: " << c.member_sha256
             << "\ncatalogVerification: " << c.catalog_verification
+            << "\ncatalogSha256: " << c.catalog_sha256 << "\ncatalogSize: " << c.catalog_size
             << "\nverification: " << c.verification.overall << '\n';
+        if (c.windows_sha256_rank) out << "windowsSha256Rank: " << c.windows_sha256_rank << '\n';
+        if (c.windows_sha1_rank) out << "windowsSha1Rank: " << c.windows_sha1_rank << '\n';
         for (std::size_t i = 0; i < c.signatures.size(); ++i)
             if (c.signatures[i].catalog_membership)
                 out << "signature[" << i << "].catalogMembership: " << membership(*c.signatures[i].catalog_membership) << '\n';
@@ -332,7 +349,11 @@ std::string to_text(const Analysis& a) {
         out << "\ncatalogDiscovery: " << d.status << "\nsource: " << d.source
             << "\ncandidates: " << d.candidates.size() << '\n';
         for (const auto& warning : d.warnings) out << "discovery warning: " << warning << '\n';
-        for (const auto& candidate : d.candidates) print_catalog(candidate);
+        if (d.windows_source) out << "windowsSource: " << source_json(*d.windows_source) << '\n';
+        for (std::size_t i = 0; i < d.candidates.size(); ++i) {
+            out << "candidate[" << i << "]\n";
+            print_catalog(d.candidates[i]);
+        }
     }
     return out.str();
 }

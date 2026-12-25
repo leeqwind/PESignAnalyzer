@@ -55,7 +55,15 @@ bool catalog_content_valid(const std::uint8_t* data, std::size_t size);
 CatalogMembership catalog_membership(const std::uint8_t* data, std::size_t size,
                                      const AnalysisContext& options);
 constexpr std::size_t max_catalog_candidates = 64;
-std::vector<std::filesystem::path> system_catalogs(const AnalysisContext& options, CatalogDiscovery& discovery);
+struct CatalogRanks {
+    std::size_t sha256 = 0;
+    std::size_t sha1 = 0;
+};
+using SystemCatalogs = std::map<std::filesystem::path, CatalogRanks>;
+SystemCatalogs system_catalogs(const AnalysisContext& options, CatalogDiscovery& discovery);
+WindowsSignatureSource windows_signature_source(const std::filesystem::path& file,
+                                               const std::vector<std::uint8_t>& bytes);
+void match_windows_source(WindowsSignatureSource& source, const CatalogDiscovery& discovery);
 bool catalog_content_contains(const std::uint8_t* data, std::size_t size,
     const std::vector<std::uint8_t>& digest);
 

@@ -67,6 +67,7 @@ struct Options {
     std::string filename_hint; // Extension hint for analyze_bytes (e.g. "sample.msi").
     std::filesystem::path catalog_evidence; // Compare independently with a signed SHA-256 catalog member.
     bool discover_catalog_evidence = false; // Enumerate independently, using catalog_directories or Windows.
+    bool windows_signature_source = false; // Opt in to a separate native catalog-first observation.
 };
 
 struct Verification {
@@ -116,6 +117,7 @@ struct Signer {
     std::string issuer_common_name;
     std::string certificate_sha1;
     std::string certificate_sha256;
+    std::string signature_value_sha256; // CMS signature octets, for independent catalog comparisons.
 };
 
 // Per signed CTL. Identifier hits alone never establish membership or trust.
@@ -173,6 +175,21 @@ struct CatalogEvidence {
     std::vector<std::string> errors;
     std::string legacy_member_sha1; // Validated v1 reference, diagnostic only.
     std::string catalog_verification = "not_performed"; // Signed CTL alone, before the member requirement.
+    std::string catalog_sha256; // Complete file, including unsigned metadata.
+    std::size_t catalog_size = 0;
+    std::size_t windows_sha256_rank = 0; // One-based database positions. Zero means no observation.
+    std::size_t windows_sha1_rank = 0;
+};
+
+// Diagnostic only. Neither a native decision nor a different candidate can
+// substitute for verification of the input or any individual catalog pair.
+struct WindowsSignatureSource {
+    std::string kind = "unknown"; // catalog, embedded or unknown
+    std::string status = "unavailable";
+    std::string signer_sha256;
+    std::string signature_value_sha256;
+    std::vector<std::size_t> matching_candidates; // Zero-based indexes in CatalogDiscovery::candidates.
+    std::string diagnostic;
 };
 
 struct CatalogDiscovery {
@@ -180,6 +197,7 @@ struct CatalogDiscovery {
     std::string status; // complete, no_match, partial, unavailable or unsupported
     std::vector<CatalogEvidence> candidates;
     std::vector<std::string> warnings;
+    std::optional<WindowsSignatureSource> windows_source;
 };
 
 struct Analysis {

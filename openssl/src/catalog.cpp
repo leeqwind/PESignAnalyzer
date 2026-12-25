@@ -469,6 +469,8 @@ CatalogEvidence compare_catalog(const std::vector<std::uint8_t>& bytes, const An
     catalog.subject = "catalog";
     try {
         const auto payload = read_file(path, max_catalog_bytes);
+        evidence.catalog_size = payload.size();
+        evidence.catalog_sha256 = hex_bytes(formats::hash(EVP_sha256(), payload));
         if (!catalog_within_limits(payload)) throw ParseError("Catalog exceeds signature limits");
         parse_pkcs7(payload.data(), payload.size(), 0, catalog, &options);
         if (!catalog.signatures.empty())
@@ -490,7 +492,8 @@ CatalogEvidence compare_catalog(const std::vector<std::uint8_t>& bytes, const An
     return evidence;
 }
 
-void collect_evidence(const std::vector<std::uint8_t>& bytes, AnalysisContext& options, Analysis& result) {
+void collect_evidence(const std::vector<std::uint8_t>& bytes, const std::filesystem::path& file,
+                      AnalysisContext& options, Analysis& result) {
     if (!options.catalog_evidence.empty()) {
         try {
             prepare_catalog_member(bytes, options);
@@ -506,6 +509,8 @@ void collect_evidence(const std::vector<std::uint8_t>& bytes, AnalysisContext& o
     if (!options.discover_catalog_evidence) return;
     auto& discovery = result.catalog_discovery.emplace();
     discovery.source = options.catalog_directories.empty() ? "windows" : "directories";
+    if (options.windows_signature_source)
+        discovery.windows_source = windows_signature_source(file, bytes);
     try {
         prepare_catalog_member(bytes, options);
     } catch (const ParseError& error) {
@@ -513,7 +518,7 @@ void collect_evidence(const std::vector<std::uint8_t>& bytes, AnalysisContext& o
         discovery.warnings.push_back(error.what());
         return;
     }
-    std::vector<std::filesystem::path> paths;
+    SystemCatalogs paths;
     if (options.catalog_directories.empty()) {
         paths = system_catalogs(options, discovery);
     } else {
@@ -525,22 +530,32 @@ void collect_evidence(const std::vector<std::uint8_t>& bytes, AnalysisContext& o
                     discovery.warnings.push_back("Catalog candidate limit reached");
                     return false;
                 }
-                paths.push_back(path);
+                paths.try_emplace(path);
                 return true;
             });
-        std::sort(paths.begin(), paths.end());
         if (!discovery.warnings.empty()) discovery.status = "partial";
     }
     // Reload each candidate and recheck membership in the exact signed bytes.
     // Never trust a prefix hit, a cached match or a Windows database entry.
-    for (const auto& path : paths) discovery.candidates.push_back(compare_catalog(bytes, options, path));
+    for (const auto& [path, ranks] : paths) {
+        auto evidence = compare_catalog(bytes, options, path);
+        evidence.windows_sha256_rank = ranks.sha256;
+        evidence.windows_sha1_rank = ranks.sha1;
+        discovery.candidates.push_back(std::move(evidence));
+    }
     if (discovery.status.empty()) discovery.status = paths.empty() ? "no_match" : "complete";
+    if (discovery.windows_source) match_windows_source(*discovery.windows_source, discovery);
 }
 } // namespace
 
 Analysis analyze_with_options(const std::vector<std::uint8_t>& bytes,
     const std::filesystem::path& file, const Options& settings) {
     AnalysisContext options(settings);
+    if (options.windows_signature_source) {
+        if (!options.catalog_directories.empty() || !options.offline_roots.empty())
+            throw ParseError("windows_signature_source conflicts with catalog_directories and offline_roots");
+        options.discover_catalog_evidence = true;
+    }
     if (options.discover_catalog_evidence) {
         if (options.embedded_only || !options.catalog.empty() || !options.catalog_evidence.empty())
             throw ParseError("discover_catalog_evidence conflicts with embedded_only, catalog and catalog_evidence");
@@ -560,7 +575,7 @@ Analysis analyze_with_options(const std::vector<std::uint8_t>& bytes,
     const bool verify = options.verify || options.strict_timestamps || options.revocation != RevocationMode::none;
     const auto finish = [&] {
         summarize(result, verify);
-        collect_evidence(bytes, options, result);
+        collect_evidence(bytes, file, options, result);
     };
     if (analyze_subject(bytes, file.empty() ? options.filename_hint : utf8(file), options, result, verify, true)) {
         result.file = utf8(file);

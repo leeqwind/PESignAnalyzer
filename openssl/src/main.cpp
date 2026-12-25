@@ -17,6 +17,7 @@ void usage() {
               << "  -c, --catalog <file>        Catalog fallback.\n"
               << "  --catalog-evidence <file>   Verify a catalog separately; implies --verify.\n"
               << "  --discover-catalog-evidence Verify all matching catalogs separately; implies --verify.\n"
+              << "  --windows-signature-source  Also observe Windows catalog-first selection (native policy, may use network).\n"
               << "  --catalog-dir <directory>   Search catalogs recursively; repeatable.\n"
               << "  --embedded-only             Disable catalog fallback.\n"
               << "  --offline-roots <file>      Verify with self-signed PEM roots only, without downloads.\n"
@@ -36,7 +37,7 @@ void usage() {
 bool known_option(const std::string& argument) {
     static const char* const flags[] = {"--", "--json", "--batch", "--help", "-h", "/?", "--version",
         "-V", "--verify", "--strict-timestamps", "--embedded-only", "--no-system-roots", "--catalog",
-        "-c", "--catalog-dir", "--catalog-evidence", "--discover-catalog-evidence",
+        "-c", "--catalog-dir", "--catalog-evidence", "--discover-catalog-evidence", "--windows-signature-source",
         "--ca-file", "--ca-dir", "--crl-file", "--crl-dir", "--revocation-cache",
         "--revocation", "--network-timeout", "--offline-roots", "--revoked-certificates"};
     for (const auto* flag : flags) if (argument == flag) return true;
@@ -99,7 +100,8 @@ int run(int argc, Char** argv) {
             settings.verify = true;
         }
         else if (options && argument == "--embedded-only") settings.embedded_only = true;
-        else if (options && argument == "--discover-catalog-evidence") {
+        else if (options && (argument == "--discover-catalog-evidence" || argument == "--windows-signature-source")) {
+            if (argument == "--windows-signature-source") settings.windows_signature_source = true;
             settings.discover_catalog_evidence = true;
             settings.verify = true;
         }
@@ -153,6 +155,10 @@ int run(int argc, Char** argv) {
     if (!batch && paths.size() > 1) { std::cerr << "Error: use --batch for multiple files.\n"; return 2; }
     if (paths.empty()) {
         usage();
+        return 2;
+    }
+    if (settings.windows_signature_source && (!settings.catalog_directories.empty() || !settings.offline_roots.empty())) {
+        std::cerr << "Error: --windows-signature-source conflicts with --catalog-dir and --offline-roots.\n";
         return 2;
     }
     if (settings.discover_catalog_evidence &&

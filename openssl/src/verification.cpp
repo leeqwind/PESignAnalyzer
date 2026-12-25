@@ -805,6 +805,12 @@ void verify_decoded(PKCS7* p7, std::size_t index, const std::vector<std::uint8_t
         const ASN1_OBJECT* content_type = p7->d.sign->contents ? p7->d.sign->contents->type : nullptr;
         if (has_content && verify_signer(signer, certificate, content, content_type, false, verification))
             verification.cms_signature = "valid";
+        if (signature.catalog_membership && verification.cms_signature == "valid") {
+            const auto value = bytes(signer->enc_digest);
+            formats::Hash hash(EVP_sha256());
+            hash.update(value.data, value.size);
+            signature.signers[metadata_signer - 1].signature_value_sha256 = hex_bytes(hash.finish());
+        }
         auto time = verify_timestamps(signer, p7->d.sign->cert, options, verification, p7->d.sign->crl);
         if (!options.offline_roots.empty()) time.reset();
         const ChainResult chain = verify_chain(certificate, p7->d.sign->cert, options, time, false, p7->d.sign->crl);

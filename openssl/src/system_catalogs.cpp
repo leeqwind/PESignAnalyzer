@@ -5,8 +5,6 @@
 #include <wintrust.h>
 #include <mscat.h>
 
-#include <algorithm>
-#include <set>
 #endif
 
 namespace pesign::detail {
@@ -41,8 +39,8 @@ std::filesystem::path catalog_path(const wchar_t* name) {
 
 // Query by the digest of the exact bytes already read. The database only
 // locates files. Each returned CTL and its signatures still need verification.
-std::vector<std::filesystem::path> system_catalogs(const AnalysisContext& options, CatalogDiscovery& discovery) {
-    std::vector<std::filesystem::path> paths;
+SystemCatalogs system_catalogs(const AnalysisContext& options, CatalogDiscovery& discovery) {
+    SystemCatalogs paths;
 #ifdef _WIN32
     using Acquire = BOOL (WINAPI*)(HCATADMIN*, const GUID*, LPCWSTR, PCCERT_STRONG_SIGN_PARA, DWORD);
     const auto acquire = reinterpret_cast<Acquire>(
@@ -56,7 +54,6 @@ std::vector<std::filesystem::path> system_catalogs(const AnalysisContext& option
         discovery.status = "partial";
         discovery.warnings.push_back(message);
     };
-    std::set<std::filesystem::path> seen;
     for (const auto* digest : {&options.catalog_member_sha256, &options.catalog_member_sha1}) {
         if (digest->empty()) continue;
         CatalogSearch search;
@@ -89,15 +86,15 @@ std::vector<std::filesystem::path> system_catalogs(const AnalysisContext& option
                 continue;
             }
             const auto path = catalog_path(info.wszCatalogFile);
-            if (!seen.insert(path).second) continue;
-            if (paths.size() == max_catalog_candidates) {
+            if (paths.size() == max_catalog_candidates && !paths.count(path)) {
                 warn("Catalog candidate limit reached");
                 return paths;
             }
-            paths.push_back(path);
+            auto& ranks = paths[path];
+            auto& rank = digest->size() == 32 ? ranks.sha256 : ranks.sha1;
+            if (!rank) rank = n + 1;
         }
     }
-    std::sort(paths.begin(), paths.end());
 #else
     (void)options;
     discovery.status = "unavailable";

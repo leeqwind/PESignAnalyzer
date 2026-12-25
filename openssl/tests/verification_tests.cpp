@@ -1688,6 +1688,8 @@ int run(int argc, Char** argv) {
                             d.candidates.at(2).verification.overall == "valid", "candidates not verified independently");
                     require(pesign::to_json(r).find("\"catalogDiscovery\":{") != std::string::npos &&
                             pesign::to_text(r).find("candidates: 3") != std::string::npos, "discovery output missing");
+                    require(!d.windows_source && pesign::to_json(r).find("\"windowsSource\"") == std::string::npos,
+                            "unsolicited native source lookup");
                 }
                 const auto bare = pesign::analyze_bytes(image(), opts);
                 require(bare.status == "unsigned" && bare.signatures.empty() &&
@@ -1740,6 +1742,65 @@ int run(int argc, Char** argv) {
                 save(hash(stream), cabinet, tlv(0xa1, Bytes{}));
                 require(pesign::analyze_bytes(cab, opts).catalog_evidence.value().verification.overall == "invalid",
                         "CAB accepted a malformed subject link");
+            }},
+            {"Native source correlation preserves invalid timestamps and duplicate catalog paths", [&] {
+                auto opts = options(fixtures);
+                opts.strict_timestamps = true;
+                opts.discover_catalog_evidence = true;
+                const auto dir = fixtures.directory / "source";
+                std::filesystem::create_directories(dir);
+                opts.catalog_directories = {dir};
+                const auto digest = image_hash(image());
+                const auto fields = tlv(0x30, concat(oid("1.3.6.1.4.1.311.2.1.4"), tlv(0x31, indirect_data(digest))));
+                auto alternate = signed_catalog(fixtures, microsoft_ctl({digest}, true, fields));
+                auto observed = signed_catalog(fixtures, microsoft_ctl({digest, Bytes(32, 7)}, true, fields));
+                attach_timing(observed.get(), fixtures, TimingCase::shifted_legacy);
+                write(dir / "a.cat", der(alternate.get(), i2d_PKCS7));
+                const auto catalog = der(observed.get(), i2d_PKCS7);
+                write(dir / "b.cat", catalog);
+                auto result = pesign::analyze_bytes(image(), opts);
+                auto& d = result.catalog_discovery.value();
+                const auto& s = d.candidates.at(1).signatures.at(0).signers.at(0);
+                require(d.candidates.at(0).verification.overall == "valid" &&
+                        s.certificate_sha256 == d.candidates[0].signatures[0].signers[0].certificate_sha256 &&
+                        d.candidates[1].verification.timestamp == "invalid" &&
+                        d.candidates[1].catalog_size == catalog.size() &&
+                        d.candidates[1].catalog_sha256 == pesign::detail::hex_bytes(hash(catalog)) &&
+                        s.signature_value_sha256 == pesign::detail::hex_bytes(hash(signature_bytes(
+                            sk_PKCS7_SIGNER_INFO_value(observed->d.sign->signer_info, 0)))),
+                        "catalog identity or strict failure lost");
+                auto& source = d.windows_source.emplace();
+                source.kind = "catalog";
+                source.signer_sha256 = s.certificate_sha256;
+                source.signature_value_sha256 = s.signature_value_sha256;
+                const auto check = [&](const char* state, std::vector<std::size_t> matches) {
+                    pesign::detail::match_windows_source(source, d);
+                    require(source.status == state && source.matching_candidates == matches &&
+                            result.status == "unsigned" && d.candidates[1].verification.overall == "invalid" &&
+                            d.candidates[0].verification.overall == "valid", "native source changed independent trust");
+                };
+                check("unique", {1});
+                require(pesign::to_json(result).find("\"matchingCandidates\":[1]") != std::string::npos &&
+                        pesign::to_text(result).find("windowsSource: ") != std::string::npos, "source evidence missing");
+                auto copy = d.candidates[1];
+                copy.file = "duplicate.cat";
+                d.candidates.push_back(copy);
+                check("identical_copies", {1, 2});
+                d.candidates[2].catalog_sha256 = std::string(64, '0');
+                check("ambiguous", {1, 2});
+                d.candidates[2].signatures[0].signers[0].verification.cms_signature = "invalid";
+                check("unique", {1});
+                d.status = "partial";
+                check("incomplete", {1});
+                d.status = "complete";
+                source.signer_sha256 = std::string(64, '0');
+                check("unmatched", {});
+                source.signer_sha256 = copy.signatures[0].signers[0].certificate_sha256;
+                source.signature_value_sha256 = std::string(64, '0');
+                check("unmatched", {});
+                source.signature_value_sha256 = copy.signatures[0].signers[0].signature_value_sha256;
+                d.candidates[1].signatures[0].parent_signature = 0;
+                check("unmatched", {});
             }},
             {"Catalog evidence counts conflicting identifiers and checks every signed CTL", [&] {
                 auto opts = options(fixtures);

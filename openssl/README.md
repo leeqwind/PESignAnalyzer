@@ -220,6 +220,39 @@ CAT 使用完整文件字节，包括签名本身。要求唯一的成员标识�
   只有一个额外 ESS 引用且摘要不符时列出签名内的值和随附证书完整 DER 的摘要。
   不进行时区修正，也不以目录或其他签名的时间代替失败的时间戳。
 
+### 观察 Windows 选取的签名来源
+
+```powershell
+PESignAnalyzerOpenSSL.exe --json --strict-timestamps --windows-signature-source sample.sys
+```
+
+`--windows-signature-source`（C++ 的 `Options::windows_signature_source`）隐含系统目录发现与验证。
+此选项单独调用 Windows 的目录优先查询，可能由系统策略触发网络访问，默认关闭。
+不能与 `--catalog-dir`、`--offline-roots`、`--embedded-only`、`--catalog` 或
+`--catalog-evidence` 同用。只需要离线枚举时仍可使用 `--discover-catalog-evidence`。
+
+结果位于 `catalogDiscovery.windowsSource`。系统 API 返回的签名者证书 SHA-256 和 CMS 签名值
+SHA-256 必须同时对应候选中已校验 CMS 的顶层 CTL 签名者。`matchingCandidates` 是
+`candidates` 的零基下标数组。还需分别检查对应项的 `verification`，即使另一项验证通过也不会替换它。
+
+| 状态 | 含义 |
+| --- | --- |
+| `unique` | 发现的候选中仅一个路径与签名对应 |
+| `identical_copies` | 多个路径与签名对应，完整目录 SHA-256 相同，不能唯一确定路径 |
+| `ambiguous` | 对应签名相同，目录文件内容不同 |
+| `incomplete` | 枚举或读取不完整，已匹配的下标仅供参考 |
+| `unmatched` | 观察到目录签名，但无法对应到已验证 CMS 的候选 |
+| `not_catalog` | 原生查询返回内嵌签名 |
+| `unavailable` | 当前平台、文件或原生接口未提供可用证据，详见 `diagnostic` |
+
+Windows 观察依赖可选导出 `WTGetSignatureInfo`，其接口不具备公开 SDK 的稳定性保证。
+仅对有路径且与已读内容逐字节一致的文件查询。此处记录目录优先查询的结果。
+PowerShell 还可能在该查询失败后回退到直接文件验证。分析器不在缺少原生证据时猜测来源。
+
+独立目录报告中的 `catalogSize` 和 `catalogSha256` 覆盖整个目录文件。
+`windowsSha256Rank` 和 `windowsSha1Rank` 分别为各索引本次枚举的位置，从 1 开始，
+未命中则省略。候选仍按路径排序。枚举顺序、目录大小与时间戳新旧均不参与信任决定。
+
 带有 MD5 内容摘要的旧脚本仅重算摘要供诊断。摘要不符时记录 `image_digest_mismatch`，
 相符时 `contentDigest` 为 `unsupported`，两者均验证失败。无法重算时不推断摘要不符。
 WSH 的内嵌摘要使用去掉签名块的 UTF-16LE 内容和签名起始位置，区别于上述目录摘要。
@@ -474,6 +507,23 @@ digest matches. The distinction compares the complete encoded entries.
 Strict timestamp diagnostics include the original times for validity failures
 and both digests for a single additional ESS reference that does not match the
 attached timing certificate. No clock adjustment is applied.
+
+`--windows-signature-source` opts into a separate native catalog-first query
+and implies system discovery. Windows policy may cause network access.
+It conflicts with explicit catalog directories, offline roots, embedded-only
+mode and explicit catalogs. The optional `WTGetSignatureInfo` export has no
+stable SDK contract. Its result can differ from PowerShell's final result
+when PowerShell falls back to direct verification.
+
+`catalogDiscovery.windowsSource.matchingCandidates` lists zero-based indexes
+whose top-level CTL signer certificate and CMS signature value both match
+by SHA-256 after CMS verification. Inspect each pair's `verification` separately.
+`unique` means one match, `identical_copies` means the whole catalog hashes
+agree and `ambiguous` means matching signatures occur in different files.
+Other states are `incomplete`, `unmatched`, `not_catalog` and `unavailable`.
+Catalog file size, SHA-256 and the one-based Windows SHA-256/SHA-1 enumeration
+positions are diagnostic only. The candidate list remains sorted by path.
+No observed source grants trust or changes the main verdict or exit code.
 
 Embedded script MD5 digests are recomputed for diagnosis only. A measured
 mismatch is invalid and even a match remains unsupported.
