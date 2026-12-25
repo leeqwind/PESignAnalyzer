@@ -219,7 +219,7 @@ inline Bytes image_hash(const Bytes& bytes, bool plus = false, const EVP_MD* md 
     return hash(authenticated, md);
 }
 inline Bytes indirect_data(const Bytes& digest, int algorithm_nid = NID_sha256,
-                           const char* subject_oid = "1.3.6.1.4.1.311.2.1.15") {
+                           const char* subject_oid = "1.3.6.1.4.1.311.2.1.15", const Bytes& flags = {0}) {
     auto info = own<X509_SIG, X509_SIG_free>(X509_SIG_new(), "DigestInfo");
     X509_ALGOR* algorithm = nullptr;
     ASN1_OCTET_STRING* value = nullptr;
@@ -227,8 +227,7 @@ inline Bytes indirect_data(const Bytes& digest, int algorithm_nid = NID_sha256,
     X509_ALGOR_set0(algorithm, OBJ_dup(OBJ_nid2obj(algorithm_nid)), V_ASN1_NULL, nullptr);
     ssl_check(ASN1_OCTET_STRING_set(value, digest.data(), static_cast<int>(digest.size())) == 1,
               "image digest");
-    const Bytes attribute = tlv(0x30, concat(oid(subject_oid),
-                                            tlv(0x30, Bytes{0x03, 0x01, 0x00})));
+    const Bytes attribute = tlv(0x30, concat(oid(subject_oid), tlv(0x30, tlv(3, flags))));
     return tlv(0x30, concat(attribute, der(info.get(), i2d_X509_SIG)));
 }
 inline P7 signed_data(const Bytes& content, const char* content_oid = spc_oid,

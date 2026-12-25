@@ -137,18 +137,24 @@ P7 catalog(const Fixtures& fixtures, const Bytes& member) {
     ssl_check(PKCS7_add_certificate(p7.get(), fixtures.intermediate.get()) == 1, "catalog intermediate");
     return p7;
 }
-Bytes microsoft_ctl(const std::vector<Bytes>& members, bool v2, const Bytes& attributes = {}) {
+Bytes microsoft_ctl_entries(const Bytes& entries, bool v2) {
     const auto usage = tlv(0x30, oid("1.3.6.1.4.1.311.12.1.1"));
     const auto list_identifier = tlv(0x04, Bytes(16, 0x37));
     const Bytes sequence_number{0x02,0x01,0x01};
     const auto time = tlv(0x17, Bytes{'2','6','0','1','0','2','0','3','0','4','0','5','Z'});
     const auto algorithm = tlv(0x30, concat(oid(v2 ? "1.3.6.1.4.1.311.12.1.3" : "1.3.6.1.4.1.311.12.1.2"),
                                            Bytes{0x05,0x00}));
-    Bytes entries;
-    for (const auto& member : members)
-        entries = concat(std::move(entries), tlv(0x30, concat(tlv(0x04, member), tlv(0x31, attributes))));
     return tlv(0x30, concat(concat(concat(concat(concat(usage, list_identifier), sequence_number), time), algorithm),
                            tlv(0x30, entries)));
+}
+Bytes microsoft_ctl_entry(const Bytes& member, const Bytes& attributes) {
+    return tlv(0x30, concat(tlv(0x04, member), tlv(0x31, attributes)));
+}
+Bytes microsoft_ctl(const std::vector<Bytes>& members, bool v2, const Bytes& attributes = {}) {
+    Bytes entries;
+    for (const auto& member : members)
+        entries = concat(std::move(entries), microsoft_ctl_entry(member, attributes));
+    return microsoft_ctl_entries(entries, v2);
 }
 P7 signed_catalog(const Fixtures& fixtures, const Bytes& content) {
     constexpr const char* catalog_oid = "1.3.6.1.4.1.311.10.1";
@@ -966,6 +972,11 @@ int run(int argc, Char** argv) {
                 check(TimingCase::fractional_expiry, {"after notAfter"});
                 check(TimingCase::shifted_legacy, {"128 bytes", weak, "before notBefore", "ESS digest mismatch",
                                                    "signed=", "attachedDER=", "genTime=", "notBefore=", "notAfter="});
+                check(TimingCase::shifted_inside_legacy, {"128 bytes", weak, "ESS digest mismatch", "signed=",
+                    "attachedDER=", "genTime within attached validity interval", "genTime=20260102030405",
+                    "notBefore=20260102020000Z", "notAfter=20260103020000Z"});
+                check(TimingCase::changed, {"ESS digest mismatch", "genTime within attached validity interval"});
+                check(TimingCase::v1_changed, {"ESS v1 SHA-1 digest mismatch", "genTime within attached validity interval"});
             }},
             {"Strict CAB timestamps report timing validity and ESS digest failures independently", [&] {
                 auto strict = options(fixtures);
@@ -988,7 +999,7 @@ int run(int argc, Char** argv) {
                         require(count(error) == 1, std::string("expected one diagnostic for ") + error);
                     require(static_cast<std::size_t>(count("Timestamp 0: Strict RFC3161 ESS")) == errors.size() &&
                             !count("ignored"), "expected separate strict timestamp diagnostics");
-                    if (test == TimingCase::shifted_legacy) {
+                    if (test == TimingCase::shifted_legacy || test == TimingCase::shifted_inside_legacy) {
                         const auto compatible = pesign::analyze_bytes(bytes, options(fixtures));
                         valid(compatible, "CAB compatibility policy");
                         const auto& warning = first(compatible);
@@ -1011,6 +1022,7 @@ int run(int argc, Char** argv) {
                 check(TimingCase::malformed_bits, {"Malformed timing certificate signature fields"});
                 check(TimingCase::shifted_validity, {validity, digest});
                 check(TimingCase::shifted_legacy, {validity, digest, signature});
+                check(TimingCase::shifted_inside_legacy, {digest, signature});
             }},
             {"Microsoft additional ESS references distinguish compatibility and strict policy", [&] {
                 auto ms = fixtures.signature(fixtures.expired.get());
@@ -1801,6 +1813,51 @@ int run(int argc, Char** argv) {
                 source.signature_value_sha256 = copy.signatures[0].signers[0].signature_value_sha256;
                 d.candidates[1].signatures[0].parent_signature = 0;
                 check("unmatched", {});
+            }},
+            {"Signed PE Hint differences explain duplicate members without making them unique", [&] {
+                auto opts = options(fixtures);
+                opts.catalog_evidence = fixtures.directory / "hints.cat";
+                const auto digest = image_hash(image());
+                const auto attr = tlv(0x30, concat(oid("1.3.6.1.4.1.311.2.1.4"), tlv(0x31, indirect_data(digest))));
+                const auto hint = [](const Bytes& path, char last = 't', unsigned char flag = 1) {
+                    const auto field = tlv(0x30, join({tlv(0x1e, {0,'H',0,'i',0,'n',0,static_cast<unsigned char>(last)}),
+                        tlv(2, {0x10,1,0,flag}), tlv(4, path)}));
+                    return tlv(0x30, concat(oid("1.3.6.1.4.1.311.12.2.1"), tlv(0x31, field)));
+                };
+                const auto a = hint({'a',0,0,0});
+                const auto b = hint({'b',0,'c',0,0,0});
+                const auto entry = [&](const Bytes& metadata) {
+                    return microsoft_ctl_entry(digest, concat(attr, metadata));
+                };
+                const auto check = [&](const Bytes& entries, const std::string& status, std::size_t count = 2) {
+                    auto cat = signed_catalog(fixtures, microsoft_ctl_entries(entries, true));
+                    write(opts.catalog_evidence, der(cat.get(), i2d_PKCS7));
+                    const auto result = pesign::analyze_bytes(image(), opts);
+                    const auto& evidence = result.catalog_evidence.value();
+                    const auto& member = evidence.signatures.at(0).catalog_membership.value();
+                    require(result.status == "unsigned" && evidence.catalog_verification == "valid" &&
+                            evidence.verification.content_digest == "error" && evidence.verification.overall == "invalid" &&
+                            member.status == status && member.identifiers == count && member.matching_indirect_data == count &&
+                            evidence.issues.at(0).code == "catalog_member_" + status, "duplicate Hint classification: " + status);
+                };
+                for (bool strict : {false, true}) {
+                    opts.strict_timestamps = strict;
+                    check(join({entry(a), entry(b)}), "duplicate_hint_only");
+                    check(join({entry(b), entry(a), entry(b)}), "duplicate_hint_only", 3);
+                    check(join({entry(a), entry(a)}), "duplicate_identical");
+                }
+                for (const auto& other : {hint({'b',0}), hint({'b',0,0}), hint({0,0,'b',0,0,0}),
+                         hint({0,0xd8,0,0}), hint({0,0xdc,0,0}), hint({'b',0,0,0}, 'T'),
+                         hint({'b',0,0,0}, 't', 2), concat(a,b), Bytes{}})
+                    check(join({entry(a), entry(other)}), "duplicate_conflicting");
+                const auto extra = tlv(0x30, concat(oid("1.2.3.4"), tlv(0x31, tlv(4, {1}))));
+                check(join({entry(a), entry(b), entry(concat(b, extra))}), "duplicate_conflicting", 3);
+                check(join({entry(a), entry(concat(extra, b))}), "duplicate_conflicting");
+                check(join({entry(concat(a, b)), entry(concat(b, b))}), "duplicate_conflicting");
+                // The SHA-256 digest alone cannot prove that the complete PE subject is identical.
+                const auto changed = indirect_data(digest, NID_sha256, "1.3.6.1.4.1.311.2.1.15", {7, 0x80});
+                const auto alternate = tlv(0x30, concat(oid("1.3.6.1.4.1.311.2.1.4"), tlv(0x31, changed)));
+                check(join({entry(a), microsoft_ctl_entry(digest, concat(alternate, b))}), "duplicate_conflicting");
             }},
             {"Catalog evidence counts conflicting identifiers and checks every signed CTL", [&] {
                 auto opts = options(fixtures);

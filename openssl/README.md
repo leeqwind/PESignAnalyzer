@@ -212,12 +212,15 @@ CAT 使用完整文件字节，包括签名本身。要求唯一的成员标识�
 - 每份签名的 `signatures[].catalogMembership` 记录用于查找的 `algorithm`、
   命中标识数 `identifiers` 以及同条目内类型与摘要都相符的数量 `matchingIndirectData`。
   只有 `status=verified` 满足成员要求，单凭该状态无法证明目录可信。
-- `legacy_sha1_only`、`duplicate_identical` 和 `duplicate_conflicting` 分别表示仅匹配旧式 SHA-1、
-  重复条目的完整 DER 相同或存在差异。`indirect_mismatch` 表示标识命中但同条目缺少唯一、
+- `legacy_sha1_only` 表示仅匹配旧式 SHA-1。所有重复标识都验证失败。`duplicate_identical`
+  表示完整 DER 相同。`duplicate_hint_only` 表示每条记录都绑定相同的 PE SHA-256，
+  只有单个已识别的 `Hint` 路径值及相应长度编码不同。路径不参与匹配或消歧。
+  其余 DER 差异归入 `duplicate_conflicting`。`indirect_mismatch` 表示标识命中但同条目缺少唯一、
   匹配的间接数据。无命中、类型不支持、列表损坏分别为 `missing`、`unsupported_profile`、
   `malformed_ctl`。未能解析签名时可能没有成员信息。
 - 严格时间戳的诊断保留独立失败原因。计时属性证书越界时给出原始时间字段，
   只有一个额外 ESS 引用且摘要不符时列出签名内的值和随附证书完整 DER 的摘要。
+  即使 genTime 位于有效期内，也会在摘要不匹配时给出该结论和三个原始时间字段。
   不进行时区修正，也不以目录或其他签名的时间代替失败的时间戳。
 
 ### 观察 Windows 选取的签名来源
@@ -502,11 +505,15 @@ Each `signatures[].catalogMembership` reports the lookup algorithm, the number
 of matching identifiers and how many have matching typed indirect data in that
 entry. Only `verified` satisfies membership. `legacy_sha1_only`, `missing`,
 `indirect_mismatch`, `unsupported_profile` and `malformed_ctl` fail the pair.
-Both `duplicate_identical` and `duplicate_conflicting` fail, even when every
-digest matches. The distinction compares the complete encoded entries.
+All duplicate identifiers fail. `duplicate_identical` means identical DER.
+`duplicate_hint_only` requires matching typed PE SHA-256 data in every entry
+with differences confined to a single recognized signed `Hint` path and the
+associated lengths. Paths never select members. Other DER differences are
+reported as `duplicate_conflicting`.
 Strict timestamp diagnostics include the original times for validity failures
 and both digests for a single additional ESS reference that does not match the
-attached timing certificate. No clock adjustment is applied.
+attached timing certificate. The mismatch also shows the original times when
+genTime falls inside the validity interval. No clock adjustment is applied.
 
 `--windows-signature-source` opts into a separate native catalog-first query
 and implies system discovery. Windows policy may cause network access.

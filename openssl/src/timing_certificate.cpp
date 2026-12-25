@@ -159,7 +159,7 @@ void holder(Reader id, X509* tsa, std::vector<std::string>& failures) {
         failures.emplace_back("Timing certificate holder digest mismatch");
 }
 
-void check_validity(Reader span, const ASN1_GENERALIZEDTIME* generated, std::vector<std::string>& failures) {
+std::string check_validity(Reader span, const ASN1_GENERALIZEDTIME* generated, std::vector<std::string>& failures) {
     const auto read_time = [&]() {
         auto time = span.take(0x18);
         require(time.content.size == 15 && time.content.data[14] == 'Z');
@@ -177,18 +177,25 @@ void check_validity(Reader span, const ASN1_GENERALIZEDTIME* generated, std::vec
     const int length = ASN1_STRING_length(generated);
     const bool fraction = length > 15 && std::any_of(raw + 15, raw + length - 1,
         [](unsigned char c) { return c != '0'; });
-    if (ASN1_TIME_compare(start.get(), end.get()) != -1 || after_start == -2 || before_end == -2)
+    if (ASN1_TIME_compare(start.get(), end.get()) != -1 || after_start == -2 || before_end == -2) {
         failures.emplace_back("Invalid timing certificate validity interval");
-    else if (after_start < 0 || before_end > 0 || (before_end == 0 && fraction)) {
-        const auto utc = [](const ASN1_TIME* t) {
-            const int n = ASN1_STRING_length(t);
-            return n > 0 && n <= 64 ?
-                std::string(reinterpret_cast<const char*>(ASN1_STRING_get0_data(t)), n) : std::string("unavailable");
-        };
-        failures.emplace_back(std::string("Timestamp outside timing certificate validity (genTime ") +
-            (after_start < 0 ? "before notBefore)" : "after notAfter)") +
-            " genTime=" + utc(generated) + ", notBefore=" + utc(start.get()) + ", notAfter=" + utc(end.get()));
+        return {};
     }
+    const auto utc = [](const ASN1_TIME* t) {
+        const int n = ASN1_STRING_length(t);
+        return n > 0 && n <= 64 ?
+            std::string(reinterpret_cast<const char*>(ASN1_STRING_get0_data(t)), n) : std::string("unavailable");
+    };
+    const auto interval = " genTime=" + utc(generated) + ", notBefore=" + utc(start.get()) +
+                          ", notAfter=" + utc(end.get());
+    if (after_start < 0 || before_end > 0 || (before_end == 0 && fraction)) {
+        failures.emplace_back(std::string("Timestamp outside timing certificate validity (genTime ") +
+            (after_start < 0 ? "before notBefore)" : "after notAfter)") + interval);
+        return {};
+    }
+    // Context for an independent ESS failure. Never adjust the encoded time
+    // fields or use the interval to resolve a certificate reference.
+    return " (genTime within attached validity interval)" + interval;
 }
 
 // Only timing measurements are supported. This is NOT an attribute authority
@@ -230,6 +237,7 @@ void timing_attributes(Reader attributes, Bytes serial, std::vector<std::string>
 struct Identity {
     Bytes names;
     Bytes serial;
+    std::string validity_context;
 };
 
 Identity check_timing_certificate(const Buffer& der, X509* tsa, X509* issuer, TS_TST_INFO* info,
@@ -247,7 +255,7 @@ Identity check_timing_certificate(const Buffer& der, X509* tsa, X509* issuer, TS
     const auto inner = fields.take(0x30).encoded;
     const auto serial = fields.integer();
     require(!(serial.data[0] & 0x80) && (serial.size > 1 || serial.data[0] != 0));
-    check_validity(fields.enter(), TS_TST_INFO_get_time(info), failures);
+    const auto validity = check_validity(fields.enter(), TS_TST_INFO_get_time(info), failures);
     // The attributes are length-delimited. An unsupported measurement does
     // not prevent checking the outer signature fields or the full DER digest.
     const auto attributes = fields.single();
@@ -270,7 +278,7 @@ Identity check_timing_certificate(const Buffer& der, X509* tsa, X509* issuer, TS
             "and 256-1024 bytes), found ") + (name ? name : "unknown algorithm") + " and " +
             std::to_string(signature.size - 1) + " bytes");
     }
-    return {names.input, serial};
+    return {names.input, serial, validity};
 }
 
 const EVP_MD* reference_digest(Reader& id) {
@@ -343,7 +351,7 @@ bool resolve_timing_references(Bytes token, TS_TST_INFO* info, X509* tsa, X509* 
                                       "SHA-2 ESSCertIDv2 binding is required for timing metadata.");
             else if (legacy.count == 2)
                 failures.emplace_back("ESS v1 SHA-1 digest mismatch with the attached timing attribute certificate" +
-                                      legacy.comparison);
+                                      legacy.comparison + identity.validity_context);
             else
                 failures.emplace_back("ESS v1: Multiple additional references could not all be resolved");
             return false;
@@ -354,7 +362,8 @@ bool resolve_timing_references(Bytes token, TS_TST_INFO* info, X509* tsa, X509* 
             if (strong.count == 1)
                 failures.emplace_back("Missing SHA-2 ESSCertIDv2 binding for timing metadata");
             else if (strong.count == 2)
-                failures.emplace_back("Timing certificate ESS digest mismatch" + strong.comparison);
+                failures.emplace_back("Timing certificate ESS digest mismatch" + strong.comparison +
+                                      identity.validity_context);
             else
                 failures.emplace_back("ESS v2: Multiple additional references could not all be resolved");
         }

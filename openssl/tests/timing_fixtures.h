@@ -7,7 +7,7 @@ namespace verification_fixture {
 enum class TimingCase {
     valid, mixed, sha384, weak_id, missing, duplicate, changed, wrong_holder, wrong_name, wrong_issuer, wrong_serial,
     wrong_reference_issuer, expired, not_yet_valid, shifted_validity, sha1_signature, short_signature, shifted_legacy,
-    unknown_attribute, unknown_policy, wrong_path,
+    shifted_inside_legacy, unknown_attribute, unknown_policy, wrong_path,
     wrong_first, wrong_imprint, standard, wrong_tag, fractional_expiry, malformed_bits,
     v1_match, v1_changed, v1_missing, v1_wrong_first, v1_wrong_serial, v1_legacy, v1_shifted,
     other_clock, legacy_clock_only, dual, dual_path, dual_wrong_path, dual_wrong_first, dual_wrong_serial,
@@ -56,8 +56,9 @@ inline void attach_timing(PKCS7* p7, const Fixtures& f, TimingCase test) {
     const auto digest_info = tlv(0xa2, join({{10,1,1}, tlv(0x30, oid("1.3.14.3.2.26")),
                                             tlv(3, concat({0}, holder_hash))}));
     const auto holder = tlv(0x30, concat(tlv(0xa1, holder_name), digest_info));
-    const bool sha1 = test == TimingCase::sha1_signature || test == TimingCase::shifted_legacy || other_clock;
-    const bool shifted = test == TimingCase::shifted_validity || test == TimingCase::shifted_legacy ||
+    const bool legacy_signature = test == TimingCase::shifted_legacy || test == TimingCase::shifted_inside_legacy;
+    const bool sha1 = test == TimingCase::sha1_signature || legacy_signature || other_clock;
+    const bool shifted = test == TimingCase::shifted_validity || legacy_signature ||
                          test == TimingCase::other_clock || test == TimingCase::v1_shifted;
     const auto alg = tlv(0x30, concat(oid(sha1 ? "1.2.840.113549.1.1.5" : "1.2.840.113549.1.1.11"), {5,0}));
     const auto when = [](std::string s) { return tlv(0x18, Bytes(s.begin(), s.end())); };
@@ -85,12 +86,14 @@ inline void attach_timing(PKCS7* p7, const Fixtures& f, TimingCase test) {
     Bytes signature(length);
     ssl_check(EVP_DigestSign(ctx.get(), signature.data(), &length, info.data(), info.size()) == 1, "timing signature");
     // Model the unsupported signature fields without generating a weak signing key.
-    if (test == TimingCase::short_signature || test == TimingCase::shifted_legacy) signature.resize(128);
+    if (test == TimingCase::short_signature || legacy_signature) signature.resize(128);
     if (test == TimingCase::malformed_bits) signature.clear();
     const auto bits = tlv(3, concat({0}, signature));
     const auto ac = tlv(0x30, join({info, alg, bits}));
     // Shift only the attached validity period. The signed ESS digest still binds the original DER.
-    const auto attached = shifted ? make_info(when("20260102080000Z"), when("20260103080000Z")) : info;
+    const auto attached = test == TimingCase::shifted_inside_legacy ?
+        make_info(when("20260102020000Z"), when("20260103020000Z")) :
+        shifted ? make_info(when("20260102080000Z"), when("20260103080000Z")) : info;
     auto choice = tlv(0xa1, join({attached, alg, bits}));
     const bool v1 = test == TimingCase::v1_match || test == TimingCase::v1_changed ||
                     test == TimingCase::v1_missing || test == TimingCase::v1_wrong_first ||
