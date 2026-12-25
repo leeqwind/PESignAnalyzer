@@ -19,6 +19,7 @@ void usage() {
               << "  --discover-catalog-evidence Verify all matching catalogs separately; implies --verify.\n"
               << "  --verify-duplicate-members  Require all duplicate PE bindings and page hashes (evidence only).\n"
               << "  --windows-signature-source  Also observe Windows catalog-first selection (native policy, may use network).\n"
+                << "                              With --strict-timestamps, select independent catalog evidence separately.\n"
               << "  --catalog-dir <directory>   Search catalogs recursively; repeatable.\n"
               << "  --embedded-only             Disable catalog fallback.\n"
               << "  --offline-roots <file>      Verify with self-signed PEM roots only, without downloads.\n"

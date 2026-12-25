@@ -305,6 +305,38 @@ Windows 观察依赖可选导出 `WTGetSignatureInfo`，其接口不具备公开
 仅对有路径且与已读内容逐字节一致的文件查询。此处记录目录优先查询的结果。
 PowerShell 还可能在该查询失败后回退到直接文件验证。分析器不在缺少原生证据时猜测来源。
 
+#### 自动选取独立的严格验证证据
+
+同时开启 `--windows-signature-source --strict-timestamps` 后，读取
+`catalogDiscovery.strictSelection`。原生来源仍在 `windowsSource`。选取过程只引用同一次分析中
+已验证的候选，不改写原生匹配项、任何配对的判定、主文件结果或退出码。常规模式不提供严格选取。
+
+| `status` | 选取规则 |
+| --- | --- |
+| `windows` | 系统所选配对已严格通过，保留其优先权 |
+| `alternative` | 系统所选配对仍失败，单独选出另一份严格通过的证据 |
+| `no_alternative` | 原配对符合查找条件，但没有合格候选 |
+| `ineligible` | 原配对的问题超出可另选的范围，如仅有 SHA-1 成员 |
+| `unavailable` | 发现不完整、原生来源无法唯一定位到一份内容，或副本判定不一致 |
+
+仅前两种状态有 `candidateIndex`。这是 `candidates` 的零基下标，0 也有效。
+`eligibleCandidates` 按优先级列出本次可以选取的下标。原生配对通过时仅列出其匹配项。
+字节相同的副本可选一个代表路径，不据此断言 Windows 使用了该路径。
+
+另选仅限原生配对的微软时间戳出现明确的 ESS v2 SHA-256 附加引用不匹配，TSA 链满足当前策略。
+失去可信时间后允许原签名者链报告过期，该配对仍判失败。原配对和候选都必须有系统 SHA-256
+索引、唯一且匹配的 PE 成员与间接数据、单一顶层 CTL 签名和一个 SHA-256 签名者。
+候选须有不同的目录摘要和签名值，并独立通过严格时间戳、证书链、吊销策略及完整配对验证。
+另选不采用重复成员，即使显式启用了重复成员验证。严格模式下，唯一 SHA-256 PE 成员的
+`catalogMembership.peImageCheck` 区分普通空链接（`plain`）、完整重算匹配的 SHA-256 页表
+（`verified_pages`）、页表不匹配（`page_mismatch`）和不支持的映像属性（`unsupported`）。
+另选时双方都只允许前两种。该额外条件不改写已有配对结果。
+
+候选的签名证书主体 DER 摘要与链末证书指纹均须与原签名者对应值一致。优先选相同证书
+（`same_certificate`），否则标为 `same_subject_and_chain_end`。后者不证明公钥相同，也不向
+其他签名传递信任。同级按目录完整 SHA-256、路径升序排列。重新打开文件时应重新验证，勿将
+报告中的路径视为长期授权。
+
 独立目录报告中的 `catalogSize` 和 `catalogSha256` 覆盖整个目录文件。
 `windowsSha256Rank` 和 `windowsSha1Rank` 分别为各索引本次枚举的位置，从 1 开始，
 未命中则省略。候选仍按路径排序。枚举顺序、目录大小与时间戳新旧均不参与信任决定。
@@ -621,8 +653,38 @@ by SHA-256 after CMS verification. Inspect each pair's `verification` separately
 agree and `ambiguous` means matching signatures occur in different files.
 Other states are `incomplete`, `unmatched`, `not_catalog` and `unavailable`.
 Catalog file size, SHA-256 and the one-based Windows SHA-256/SHA-1 enumeration
-positions are diagnostic only. The candidate list remains sorted by path.
+positions do not establish trust. The candidate list remains sorted by path.
 No observed source grants trust or changes the main verdict or exit code.
+
+Combining `--windows-signature-source` and `--strict-timestamps` automatically
+reports `catalogDiscovery.strictSelection` separately from `windowsSource`.
+Only `windows` (a verified native pair) and `alternative` (a different,
+independently verified pair) supply a zero-based `candidateIndex`. Index 0
+is valid. `eligibleCandidates` lists the eligible indexes in preference order.
+A valid native pair always wins, with only its own matches listed. Identical
+copies are represented by one path without claiming Windows opened that copy.
+Incomplete discovery, ambiguous attribution or inconsistent copies yield
+`unavailable`. Other failures outside the policy yield `ineligible`. An
+eligible search with no qualifying pair yields `no_alternative`.
+
+Alternatives require a Microsoft timestamp with a mismatched additional
+ESS v2 SHA-256 reference and an accepted TSA chain (`tsaChainAccepted`).
+Expiry after loss of trusted time is allowed as a concurrent finding on the
+failed pair. Both catalogs must have a Windows SHA-256 index entry, one
+matching SHA-256 PE member and indirect digest, one top-level CTL and one
+SHA-256 signer. Duplicate members cannot be used for substitution.
+Strict single-member PE evidence reports `catalogMembership.peImageCheck`.
+Only an exact empty link (`plain`) or a fully recomputed SHA-256 page table
+(`verified_pages`) on both sides permits substitution. A `page_mismatch` or
+`unsupported` image blocks selection without rewriting the pair's verdict.
+The alternative must have a different catalog hash and signature value,
+pass all independent checks including a valid timestamp and the configured
+revocation policy, and match both the full DER subject hash and the final
+chain certificate fingerprint. The same leaf certificate takes priority
+(`same_certificate`). A match on subject and chain end alone
+(`same_subject_and_chain_end`) does not establish key continuity.
+Whole-file SHA-256 then path break ties in ascending order. No verdict or
+native observation is changed. Reverify files if reopening them later.
 
 `windowsSource.observedMemberTag` is present only for a 40- or 64-digit hex
 member tag matching the native SIP provider's indirect digest. The same

@@ -66,6 +66,7 @@ WindowsSignatureSource windows_signature_source(const std::filesystem::path& fil
                                                const std::vector<std::uint8_t>& bytes);
 std::string observed_catalog_tag(const wchar_t* tag, const std::uint8_t* digest, std::size_t size);
 void match_windows_source(WindowsSignatureSource& source, const CatalogDiscovery& discovery);
+StrictCatalogSelection select_strict_catalog(const CatalogDiscovery& discovery, const AnalysisContext& options);
 bool catalog_content_contains(const std::uint8_t* data, std::size_t size,
     const std::vector<std::uint8_t>& digest);
 

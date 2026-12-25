@@ -551,7 +551,11 @@ TimestampResult rfc3161(Bytes raw, Bytes original_signature, STACK_OF(X509)* add
     }
     ERR_clear_error();
     TimingReference timing{token_der, info.get(), result.timing_certificate, false, {}};
-    if (!check_ess(signer, chain, false, microsoft ? &timing : nullptr)) {
+    const bool ess_valid = check_ess(signer, chain, false, microsoft ? &timing : nullptr);
+    if (result.timing_certificate)
+        result.timing_certificate->tsa_chain_accepted = chain.status == "trusted" &&
+            (chain.revocation == "good" || (options.revocation == RevocationMode::none && chain.revocation == "not_checked"));
+    if (!ess_valid) {
         const std::string openssl_error = errors();
         if (timing.failures.empty()) timing.failures.push_back(openssl_error);
         if (enforce_all_ess) {
@@ -817,6 +821,12 @@ void verify_decoded(PKCS7* p7, std::size_t index, const std::vector<std::uint8_t
             formats::Hash hash(EVP_sha256());
             hash.update(value.data, value.size);
             signature.signers[metadata_signer - 1].signature_value_sha256 = hex_bytes(hash.finish());
+            const auto* subject = X509_get_subject_name(certificate);
+            unsigned char digest[EVP_MAX_MD_SIZE];
+            unsigned int length = 0;
+            if (subject && X509_NAME_entry_count(subject) > 0 &&
+                X509_NAME_digest(subject, EVP_sha256(), digest, &length) == 1 && length == 32)
+                signature.signers[metadata_signer - 1].subject_der_sha256 = hex_bytes({digest, digest + length});
         }
         auto time = verify_timestamps(signer, p7->d.sign->cert, options, verification, p7->d.sign->crl);
         if (!options.offline_roots.empty()) time.reset();

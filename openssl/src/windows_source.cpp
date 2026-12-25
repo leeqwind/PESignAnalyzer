@@ -1,5 +1,8 @@
 #include "verification_internal.h"
 
+#include <algorithm>
+#include <openssl/x509_vfy.h>
+
 #ifdef _WIN32
 #include "formats.h"
 #include <windows.h>
@@ -7,7 +10,6 @@
 #include <softpub.h>
 #include <mssip.h>
 #include <mscat.h>
-#include <algorithm>
 #include <cstring>
 #endif
 
@@ -54,6 +56,117 @@ void match_windows_source(WindowsSignatureSource& source, const CatalogDiscovery
     }
     source.status = incomplete ? "incomplete" : source.matching_candidates.empty() ? "unmatched" :
         source.matching_candidates.size() == 1 ? "unique" : different ? "ambiguous" : "identical_copies";
+}
+
+namespace {
+bool verified_pair(const CatalogEvidence& c) {
+    return c.errors.empty() && c.catalog_verification == "valid" && c.verification.overall == "valid";
+}
+
+// Only for choosing an alternative. Never infer a binding from the database
+// rank, the native tag, or another SignerInfo in the same catalog.
+const Signer* bound_pe_signer(const CatalogEvidence& c, const std::string& member, RevocationMode mode) {
+    if (c.digest_kind != "authenticode" || !c.windows_sha256_rank || c.member_sha256 != member ||
+        !c.legacy_member_sha1.empty() || c.catalog_sha256.size() != 64 || !c.errors.empty() ||
+        !c.warnings.empty() || c.signatures.size() != 1) return nullptr;
+    const auto& sig = c.signatures.front();
+    if (sig.parent_signature != -1 || sig.content_type != "1.3.6.1.4.1.311.10.1" ||
+        sig.signers.size() != 1 || !sig.catalog_membership) return nullptr;
+    const auto& m = *sig.catalog_membership;
+    if (m.status != "verified" || m.algorithm != "SHA-256" ||
+        (m.pe_image_check != "plain" && m.pe_image_check != "verified_pages") ||
+        m.identifiers != 1 || m.matching_indirect_data != 1) return nullptr;
+    const auto& signer = sig.signers.front();
+    const auto& v = signer.verification;
+    if (signer.digest_algorithm.oid != sha256_oid || signer.certificate_sha256.size() != 64 ||
+        signer.subject_der_sha256.size() != 64 || signer.signature_value_sha256.size() != 64 ||
+        v.chain.size() < 2 || v.chain.front().sha256_thumbprint != signer.certificate_sha256 ||
+        v.chain.back().sha256_thumbprint.size() != 64 || v.content_digest != "valid" ||
+        v.cms_signature != "valid" || v.signed_content != "valid" || v.signature_value != "valid" ||
+        (v.revocation != "good" && !(mode == RevocationMode::none && v.revocation == "not_checked")))
+        return nullptr;
+    return &signer;
+}
+
+bool unresolved_timing_reference(const CatalogEvidence& c, const Signer& signer) {
+    const auto& v = signer.verification;
+    if (c.catalog_verification != "invalid" || c.verification.overall != "invalid" ||
+        v.overall != "invalid" || v.timestamp != "invalid" || signer.timestamps.size() != 1 ||
+        v.timing_certificates.size() != 1) return false;
+    // Losing trusted time may also leave an expired signer. Other chain
+    // failures, unrelated issues and untrusted TSAs are outside this policy.
+    if (v.certificate_chain != "trusted" &&
+        !(v.certificate_chain == "untrusted" && v.error_code == X509_V_ERR_CERT_HAS_EXPIRED)) return false;
+    for (const auto& issue : c.issues)
+        if (issue.code != "timestamp_invalid" && issue.code != "certificate_chain_untrusted") return false;
+    const auto& t = v.timing_certificates.front();
+    return t.tsa_chain_accepted && t.ess_version == "v2" && t.hash_algorithm == "SHA256" &&
+           t.signed_digest.size() == 64 && t.attached_digest.size() == 64 &&
+           t.signed_digest != t.attached_digest && t.signature_profile != "malformed";
+}
+} // namespace
+
+StrictCatalogSelection select_strict_catalog(const CatalogDiscovery& d, const AnalysisContext& options) {
+    if (!options.strict_timestamps || d.source != "windows" || !d.windows_source ||
+        d.status != "complete" || !d.warnings.empty())
+        return {"unavailable", {}, {}, "incomplete_discovery"};
+    const auto& source = *d.windows_source;
+    const auto& matches = source.matching_candidates;
+    if (source.kind != "catalog" || (source.status != "unique" && source.status != "identical_copies") ||
+        matches.empty()) return {"unavailable", {}, {}, "unresolved_windows_source"};
+    const auto& original = d.candidates.at(matches.front());
+    for (auto i : matches) {
+        const auto& copy = d.candidates.at(i);
+        if (copy.catalog_sha256 != original.catalog_sha256 || copy.verification.overall != original.verification.overall ||
+            copy.catalog_verification != original.catalog_verification)
+            return {"unavailable", {}, {}, "inconsistent_copies"};
+    }
+    if (verified_pair(original)) return {"windows", matches.front(), matches, "verified_windows_pair"};
+
+    if (options.catalog_member_kind != CatalogMemberKind::pe || options.catalog_member_sha256.size() != 32)
+        return {"ineligible", {}, {}, "unsupported_member"};
+    const auto member = hex_bytes(options.catalog_member_sha256);
+    for (auto i : matches) {
+        const auto& copy = d.candidates[i];
+        const auto* signer = bound_pe_signer(copy, member, options.revocation);
+        if (!signer || signer->certificate_sha256 != source.signer_sha256 ||
+            signer->signature_value_sha256 != source.signature_value_sha256 ||
+            !unresolved_timing_reference(copy, *signer))
+            return {"ineligible", {}, {}, "not_isolated_ess_mismatch"};
+    }
+
+    const auto& observed = original.signatures.front().signers.front();
+    StrictCatalogSelection result{"no_alternative", {}, {}, "no_eligible_pair"};
+    for (std::size_t i = 0; i < d.candidates.size(); ++i) {
+        const auto& c = d.candidates[i];
+        if (!verified_pair(c) || !c.issues.empty() || c.catalog_sha256 == original.catalog_sha256) continue;
+        const auto* signer = bound_pe_signer(c, member, options.revocation);
+        if (!signer || signer->signature_value_sha256 == source.signature_value_sha256) continue;
+        const auto& v = signer->verification;
+        // Name and chain end are additional restrictions on a fully trusted
+        // pair. Neither proves key continuity or grants trust to the other.
+        if (v.overall == "valid" && v.certificate_chain == "trusted" && v.timestamp == "valid" &&
+            signer->subject_der_sha256 == observed.subject_der_sha256 &&
+            v.chain.back().sha256_thumbprint == observed.verification.chain.back().sha256_thumbprint)
+            result.eligible_candidates.push_back(i);
+    }
+    if (result.eligible_candidates.empty()) return result;
+    const auto same_certificate = [&](std::size_t i) {
+        return d.candidates[i].signatures.front().signers.front().certificate_sha256 == source.signer_sha256;
+    };
+    // Stable across enumeration order. Content and path only break ties
+    // after verification, never as signals of trust or of Windows priority.
+    auto& eligible = result.eligible_candidates;
+    std::sort(eligible.begin(), eligible.end(), [&](std::size_t i, std::size_t j) {
+        if (same_certificate(i) != same_certificate(j)) return same_certificate(i);
+        const auto& a = d.candidates[i];
+        const auto& b = d.candidates[j];
+        return a.catalog_sha256 != b.catalog_sha256 ? a.catalog_sha256 < b.catalog_sha256 : a.file < b.file;
+    });
+    result.status = "alternative";
+    result.candidate_index = eligible.front();
+    result.reason = same_certificate(eligible.front()) ? "same_certificate" : "same_subject_and_chain_end";
+    return result;
 }
 
 #ifdef _WIN32

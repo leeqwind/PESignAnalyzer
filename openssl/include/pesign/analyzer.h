@@ -84,6 +84,7 @@ struct TimingCertificateCheck {
     std::string signature_algorithm;
     std::size_t signature_bytes = 0;
     std::string signature_profile = "not_checked";
+    bool tsa_chain_accepted = false; // Separate from the ESS check and the timestamp verdict.
 };
 
 struct Verification {
@@ -135,6 +136,7 @@ struct Signer {
     std::string certificate_sha1;
     std::string certificate_sha256;
     std::string signature_value_sha256; // CMS signature octets, for independent catalog comparisons.
+    std::string subject_der_sha256; // Full X.509 Name of the verified catalog signer, not a display name.
 };
 
 // Per signed CTL. Identifier hits alone never establish membership or trust.
@@ -154,6 +156,7 @@ struct CatalogMembership {
     std::size_t identifiers = 0;
     std::size_t matching_indirect_data = 0;
     std::optional<CatalogDuplicateCheck> duplicate_check;
+    std::string pe_image_check; // Strict single-member selection gate, separate from the pair verdict.
 };
 
 struct Signature {
@@ -222,12 +225,22 @@ struct WindowsSignatureSource {
     std::string observed_member_tag;
 };
 
+// A reference into the independently verified evidence, never a replacement
+// for either the native observation or the primary file verification.
+struct StrictCatalogSelection {
+    std::string status = "unavailable"; // windows, alternative, no_alternative, ineligible, unavailable
+    std::optional<std::size_t> candidate_index;
+    std::vector<std::size_t> eligible_candidates; // In preference order, including identical copies.
+    std::string reason;
+};
+
 struct CatalogDiscovery {
     std::string source; // windows or directories
     std::string status; // complete, no_match, partial, unavailable or unsupported
     std::vector<CatalogEvidence> candidates;
     std::vector<std::string> warnings;
     std::optional<WindowsSignatureSource> windows_source;
+    std::optional<StrictCatalogSelection> strict_selection;
 };
 
 struct Analysis {

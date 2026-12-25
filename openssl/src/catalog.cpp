@@ -239,6 +239,18 @@ bool plain_image(View image) {
     return same_bytes(image, {plain, sizeof(plain)});
 }
 
+bool verified_table(MemberProbe& probe, View table) {
+    auto& expected = probe.options.pe_page_hashes;
+    if (!expected) {
+        try {
+            expected = compute_pe_page_hashes(probe.pe);
+        } catch (const ParseError&) {
+            expected.emplace(); // Fail closed, including on subsequent candidates.
+        }
+    }
+    return same_bytes(table, {expected->data(), expected->size()});
+}
+
 void check_duplicate(MemberProbe& probe, const PeMemberLayout& entry) {
     auto& check = *probe.result.duplicate_check;
     const auto& first = probe.first_layout;
@@ -256,15 +268,7 @@ void check_duplicate(MemberProbe& probe, const PeMemberLayout& entry) {
     if (!table.data) return;
     ++check.supported_images;
     ++check.page_hash_entries;
-    auto& expected = probe.options.pe_page_hashes;
-    if (!expected) {
-        try {
-            expected = compute_pe_page_hashes(probe.pe);
-        } catch (const ParseError&) {
-            expected.emplace(); // Fail closed, including on subsequent candidates.
-        }
-    }
-    if (same_bytes(table, {expected->data(), expected->size()})) ++check.verified_page_hash_entries;
+    if (verified_table(probe, table)) ++check.verified_page_hash_entries;
 }
 
 // CAT_NAMEVALUE has a BMPString key and a terminated UTF-16LE value here.
@@ -648,6 +652,14 @@ CatalogMembership catalog_membership(const std::uint8_t* data, std::size_t size,
         }
     } else if (!result.matching_indirect_data) result.status = "indirect_mismatch";
     else result.status = result.algorithm == "SHA-256" ? "verified" : "legacy_sha1_only";
+    if (options.strict_timestamps && result.status == "verified" &&
+        options.catalog_member_kind == CatalogMemberKind::pe) {
+        const auto image = probe.first_layout.image;
+        if (plain_image(image)) result.pe_image_check = "plain";
+        else if (const auto table = page_table(image); table.data)
+            result.pe_image_check = verified_table(probe, table) ? "verified_pages" : "page_mismatch";
+        else result.pe_image_check = "unsupported";
+    }
     return result;
 }
 
@@ -831,7 +843,10 @@ void collect_evidence(const std::vector<std::uint8_t>& bytes, const std::filesys
         discovery.candidates.push_back(std::move(evidence));
     }
     if (discovery.status.empty()) discovery.status = paths.empty() ? "no_match" : "complete";
-    if (discovery.windows_source) match_windows_source(*discovery.windows_source, discovery);
+    if (discovery.windows_source) {
+        match_windows_source(*discovery.windows_source, discovery);
+        if (options.strict_timestamps) discovery.strict_selection = select_strict_catalog(discovery, options);
+    }
 }
 } // namespace
 

@@ -1813,9 +1813,10 @@ int run(int argc, Char** argv) {
                 std::filesystem::create_directories(dir);
                 opts.catalog_directories = {dir};
                 const auto digest = image_hash(image());
-                const auto fields = tlv(0x30, concat(oid("1.3.6.1.4.1.311.2.1.4"), tlv(0x31, indirect_data(digest))));
+                const auto fields = catalog_pe::indirect(digest, catalog_pe::plain());
                 auto alternate = signed_catalog(fixtures, microsoft_ctl({digest}, true, fields));
                 auto observed = signed_catalog(fixtures, microsoft_ctl({digest, Bytes(32, 7)}, true, fields));
+                attach_timing(alternate.get(), fixtures, TimingCase::valid);
                 attach_timing(observed.get(), fixtures, TimingCase::shifted_legacy);
                 write(dir / "a.cat", der(alternate.get(), i2d_PKCS7));
                 const auto catalog = der(observed.get(), i2d_PKCS7);
@@ -1859,6 +1860,84 @@ int run(int argc, Char** argv) {
                             d.candidates[0].verification.overall == "valid", "native source changed independent trust");
                 };
                 check("unique", {1});
+                require(!d.strict_selection, "directory discovery inferred a Windows selection");
+                // Simulate only Windows provenance. Both CTLs, timestamps,
+                // chains and PE bindings above went through the real verifier.
+                pesign::detail::AnalysisContext policy(opts);
+                policy.catalog_member_sha256 = digest;
+                d.source = "windows";
+                d.candidates[0].windows_sha256_rank = 2;
+                d.candidates[1].windows_sha256_rank = 1;
+                const auto choose = [&] { return pesign::detail::select_strict_catalog(d, policy); };
+                d.strict_selection = choose();
+                const auto& picked = *d.strict_selection;
+                require(picked.status == "alternative" && picked.candidate_index == 0 &&
+                        picked.reason == "same_certificate" && picked.eligible_candidates == std::vector<std::size_t>{0} &&
+                        source.matching_candidates == std::vector<std::size_t>{1} &&
+                        d.candidates[1].verification.timestamp == "invalid" && result.status == "unsigned" &&
+                        pesign::to_json(result).find("\"strictSelection\":{\"status\":\"alternative\"") != std::string::npos &&
+                        pesign::to_json(result).find("\"candidateIndex\":0") != std::string::npos &&
+                        pesign::to_text(result).find("strictSelection: ") != std::string::npos,
+                        "alternative missing or original observation overwritten");
+                d.strict_selection.reset();
+                const auto reject = [&](auto mutate, std::size_t target = 0) {
+                    auto trial = d;
+                    auto& c = trial.candidates[target];
+                    mutate(c, c.signatures.front().signers.front());
+                    const auto choice = pesign::detail::select_strict_catalog(trial, policy);
+                    require(!choice.candidate_index && choice.eligible_candidates.empty(),
+                            "rejected or unrelated evidence was selected");
+                };
+                reject([](auto& c, auto&) { c.catalog_verification = "invalid"; });
+                reject([](auto& c, auto&) { c.verification.overall = "indeterminate"; });
+                reject([](auto& c, auto&) { c.member_sha256[0] ^= 1; });
+                reject([](auto& c, auto&) { c.windows_sha256_rank = 0; });
+                reject([](auto& c, auto&) { c.legacy_member_sha1 = std::string(40, 'F'); });
+                reject([](auto& c, auto&) { c.signatures[0].catalog_membership->status = "legacy_sha1_only"; }, 1);
+                reject([](auto& c, auto&) { c.signatures[0].catalog_membership->matching_indirect_data = 0; });
+                reject([](auto& c, auto&) { c.signatures[0].catalog_membership->identifiers = 2; });
+                reject([](auto& c, auto&) { c.signatures[0].catalog_membership->pe_image_check = "page_mismatch"; });
+                reject([](auto& c, auto&) { c.signatures[0].catalog_membership->pe_image_check = "unsupported"; }, 1);
+                reject([](auto& c, auto&) { c.signatures[0].parent_signature = 0; });
+                reject([](auto& c, auto&) { c.signatures[0].signers.emplace_back(); });
+                reject([](auto&, auto& signer) { signer.subject_der_sha256[0] ^= 1; });
+                reject([](auto&, auto& signer) { signer.verification.chain.back().sha256_thumbprint[0] ^= 1; });
+                reject([](auto&, auto& signer) { signer.verification.revocation = "revoked"; });
+                reject([](auto&, auto& signer) { signer.verification.revocation = "unknown"; }, 1);
+                reject([](auto&, auto& signer) { signer.verification.timestamp = "absent"; });
+                reject([](auto&, auto& signer) { signer.verification.cms_signature = "invalid"; });
+                reject([](auto&, auto& signer) { signer.verification.timing_certificates.clear(); }, 1);
+                reject([](auto&, auto& signer) { signer.verification.timing_certificates.front().tsa_chain_accepted = false; }, 1);
+                reject([](auto&, auto& signer) { signer.verification.certificate_chain = "untrusted"; }, 1);
+                reject([&](auto&, auto& signer) { signer.signature_value_sha256 = source.signature_value_sha256; });
+                policy.revocation = pesign::RevocationMode::cache;
+                require(!choose().candidate_index, "unchecked revocation ignored");
+                policy.revocation = pesign::RevocationMode::none;
+                policy.strict_timestamps = false;
+                require(!choose().candidate_index, "compatibility verification used as strict evidence");
+                policy.strict_timestamps = true;
+                auto renewed = d.candidates[0];
+                auto& renewed_signer = renewed.signatures[0].signers[0];
+                renewed_signer.certificate_sha256 = std::string(64, 'A');
+                renewed_signer.verification.chain.front().sha256_thumbprint = renewed_signer.certificate_sha256;
+                renewed.catalog_sha256 = std::string(64, '0');
+                renewed.file = "renewed.cat";
+                d.candidates.push_back(renewed);
+                require(choose().eligible_candidates == std::vector<std::size_t>({0, 2}),
+                        "certificate continuity must precede content ordering");
+                std::swap(d.candidates[0], d.candidates[2]);
+                require(choose().candidate_index == 2, "candidate enumeration order changed choice");
+                d.candidates[2].verification.overall = "invalid";
+                require(choose().candidate_index == 0 && choose().reason == "same_subject_and_chain_end",
+                        "renewal lost or mislabeled as same certificate");
+                d.candidates[2].verification.overall = "valid";
+                std::swap(d.candidates[0], d.candidates[2]);
+                d.candidates.pop_back();
+                const auto original_source = source;
+                source.signature_value_sha256 = d.candidates[0].signatures[0].signers[0].signature_value_sha256;
+                pesign::detail::match_windows_source(source, d);
+                require(choose().status == "windows" && choose().candidate_index == 0, "valid native pair displaced");
+                source = original_source;
                 require(pesign::to_json(result).find("\"matchingCandidates\":[1]") != std::string::npos &&
                         pesign::to_json(result).find("\"observedMemberTag\":\"" + source.observed_member_tag + "\"")
                             != std::string::npos &&
@@ -1867,15 +1946,19 @@ int run(int argc, Char** argv) {
                 copy.file = "duplicate.cat";
                 d.candidates.push_back(copy);
                 check("identical_copies", {1, 2});
+                require(choose().candidate_index == 0, "identical native copies prevented independent choice");
                 d.candidates[2].catalog_sha256 = std::string(64, '0');
                 check("ambiguous", {1, 2});
+                require(!choose().candidate_index, "ambiguous native source permitted an alternative");
                 d.candidates[2].signatures[0].signers[0].verification.cms_signature = "invalid";
                 check("unique", {1});
                 d.status = "partial";
                 check("incomplete", {1});
+                require(!choose().candidate_index, "partial discovery permitted an alternative");
                 d.status = "complete";
                 source.signer_sha256 = std::string(64, '0');
                 check("unmatched", {});
+                require(!choose().candidate_index, "unmatched native source permitted an alternative");
                 source.signer_sha256 = copy.signatures[0].signers[0].certificate_sha256;
                 source.signature_value_sha256 = std::string(64, '0');
                 check("unmatched", {});
@@ -2008,6 +2091,16 @@ int run(int argc, Char** argv) {
                 const auto sign = [&](const Bytes& entries) {
                     return signed_catalog(fixtures, microsoft_ctl_entries(entries, true));
                 };
+                const auto image_check = [&](const Bytes& record) {
+                    const auto e = analyze(sign(record).get());
+                    return e.signatures.at(0).catalog_membership.value().pe_image_check;
+                };
+                auto changed_table = table;
+                changed_table.at(4) ^= 1;
+                require(image_check(a) == "plain" && image_check(b) == "verified_pages" &&
+                        image_check(entry({info(), indirect(digest, paged(changed_table))})) == "page_mismatch" &&
+                        image_check(entry({info(), indirect(digest, paged(Bytes{1}))})) == "unsupported",
+                        "strict selection cannot distinguish missing, corrupt and verified PE page hashes");
                 const auto unique = analyze(sign(join({a,a})).get());
                 require(unique.verification.overall == "invalid" &&
                         !unique.signatures[0].catalog_membership->duplicate_check, "default uniqueness rule changed");

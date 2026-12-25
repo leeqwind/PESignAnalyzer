@@ -109,6 +109,7 @@ std::string timing_check(const TimingCertificateCheck& c) {
         + ",\"validity\":" + quote(c.validity)
         + ",\"signatureAlgorithm\":" + quote(c.signature_algorithm)
         + ",\"signatureBytes\":" + std::to_string(c.signature_bytes)
+        + ",\"tsaChainAccepted\":" + (c.tsa_chain_accepted ? "true" : "false")
         + ",\"signatureProfile\":" + quote(c.signature_profile) + "}";
 }
 
@@ -147,6 +148,7 @@ std::string signer(const Signer& s) {
         + ",\"certificateSha1\":" + quote(s.certificate_sha1)
         + ",\"certificateSha256\":" + quote(s.certificate_sha256)
         + (s.signature_value_sha256.empty() ? "" : ",\"signatureValueSha256\":" + quote(s.signature_value_sha256))
+        + (s.subject_der_sha256.empty() ? "" : ",\"subjectDerSha256\":" + quote(s.subject_der_sha256))
         + ",\"certificateIndex\":" + std::to_string(s.certificate_index)
         + ",\"timestamps\":" + array(s.timestamps, timestamp)
         + ",\"certificateChain\":" + certificate_chain(s.certificate_chain)
@@ -158,6 +160,7 @@ std::string membership(const CatalogMembership& m) {
         + ",\"algorithm\":" + quote(m.algorithm)
         + ",\"identifiers\":" + std::to_string(m.identifiers)
         + ",\"matchingIndirectData\":" + std::to_string(m.matching_indirect_data);
+    if (!m.pe_image_check.empty()) text += ",\"peImageCheck\":" + quote(m.pe_image_check);
     if (m.duplicate_check) {
         const auto& d = *m.duplicate_check;
         text += ",\"duplicateCheck\":{\"kind\":" + quote(d.kind)
@@ -250,9 +253,17 @@ static std::string source_json(const WindowsSignatureSource& s) {
         + ",\"diagnostic\":" + quote(s.diagnostic) + "}";
 }
 
+static std::string selection_json(const StrictCatalogSelection& s) {
+    return "{\"status\":" + quote(s.status) + ",\"reason\":" + quote(s.reason)
+        + (s.candidate_index ? ",\"candidateIndex\":" + std::to_string(*s.candidate_index) : "")
+        + ",\"eligibleCandidates\":" + array(s.eligible_candidates, [](std::size_t i) { return std::to_string(i); })
+        + "}";
+}
+
 static std::string discovery_json(const CatalogDiscovery& d) {
     return "{\"source\":" + quote(d.source) + ",\"status\":" + quote(d.status)
         + (d.windows_source ? ",\"windowsSource\":" + source_json(*d.windows_source) : "")
+        + (d.strict_selection ? ",\"strictSelection\":" + selection_json(*d.strict_selection) : "")
         + ",\"candidates\":" + array(d.candidates, catalog_json)
         + ",\"warnings\":" + array(d.warnings, quote) + "}";
 }
@@ -379,6 +390,7 @@ std::string to_text(const Analysis& a) {
             << "\ncandidates: " << d.candidates.size() << '\n';
         for (const auto& warning : d.warnings) out << "discovery warning: " << warning << '\n';
         if (d.windows_source) out << "windowsSource: " << source_json(*d.windows_source) << '\n';
+        if (d.strict_selection) out << "strictSelection: " << selection_json(*d.strict_selection) << '\n';
         for (std::size_t i = 0; i < d.candidates.size(); ++i) {
             out << "candidate[" << i << "]\n";
             print_catalog(d.candidates[i]);
