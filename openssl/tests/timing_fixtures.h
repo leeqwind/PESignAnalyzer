@@ -8,7 +8,7 @@ enum class TimingCase {
     valid, mixed, sha384, weak_id, missing, duplicate, changed, wrong_holder, wrong_name, wrong_issuer, wrong_serial,
     wrong_reference_issuer, expired, not_yet_valid, shifted_validity, sha1_signature, short_signature, shifted_legacy,
     shifted_inside_legacy, unknown_attribute, unknown_policy, wrong_path,
-    wrong_first, wrong_imprint, standard, wrong_tag, fractional_expiry, malformed_bits,
+    wrong_first, wrong_imprint, standard, wrong_tag, fractional_expiry, malformed_bits, malformed_changed,
     v1_match, v1_changed, v1_missing, v1_wrong_first, v1_wrong_serial, v1_legacy, v1_shifted,
     other_clock, legacy_clock_only, dual, dual_path, dual_wrong_path, dual_wrong_first, dual_wrong_serial,
     dual_changed, dual_duplicate, dual_wrong_v2, dual_weak_v2, dual_v1_only
@@ -87,7 +87,7 @@ inline void attach_timing(PKCS7* p7, const Fixtures& f, TimingCase test) {
     ssl_check(EVP_DigestSign(ctx.get(), signature.data(), &length, info.data(), info.size()) == 1, "timing signature");
     // Model the unsupported signature fields without generating a weak signing key.
     if (test == TimingCase::short_signature || legacy_signature) signature.resize(128);
-    if (test == TimingCase::malformed_bits) signature.clear();
+    if (test == TimingCase::malformed_bits || test == TimingCase::malformed_changed) signature.clear();
     const auto bits = tlv(3, concat({0}, signature));
     const auto ac = tlv(0x30, join({info, alg, bits}));
     // Shift only the attached validity period. The signed ESS digest still binds the original DER.
@@ -101,7 +101,7 @@ inline void attach_timing(PKCS7* p7, const Fixtures& f, TimingCase test) {
                     test == TimingCase::v1_legacy;
     if (test == TimingCase::changed || test == TimingCase::v1_changed) choice.back() ^= 1;
     auto reference = tlv(4, hash(test == TimingCase::wrong_tag ? choice : ac, v1 ? EVP_sha1() : EVP_sha256()));
-    if (test == TimingCase::dual_wrong_v2) reference.back() ^= 1;
+    if (test == TimingCase::dual_wrong_v2 || test == TimingCase::malformed_changed) reference.back() ^= 1;
     if (test == TimingCase::sha384 || test == TimingCase::weak_id || test == TimingCase::dual_weak_v2) {
         const auto* md = test == TimingCase::sha384 ? EVP_sha384() : EVP_sha1();
         const auto alg_id = tlv(0x30, der(OBJ_nid2obj(EVP_MD_get_type(md)), i2d_ASN1_OBJECT));

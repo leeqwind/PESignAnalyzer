@@ -265,6 +265,19 @@ PESignAnalyzerOpenSSL.exe --strict-timestamps --verify-duplicate-members --catal
 
 ### 观察 Windows 选取的签名来源
 
+`windowsSource.observedMemberTag` 记录本机 SIP 提供程序返回的成员标识。仅当标识为 40 或
+64 位十六进制字符串且与提供程序的间接数据摘要逐字节一致时才输出。同一份 CTL 中可能同时
+存在 SHA-1 与 SHA-256 记录。系统选择的签名和所用成员标识分别记录，前者匹配不代表后者相同。
+这个字段不参与判定。独立验证仍要求 SHA-256，`legacy_sha1_only` 不能使配对通过。
+
+当微软时间戳的首项 ESS 与 TSA 身份验证成功，且能够明确比较唯一一项附加引用与随附计时属性
+证书时，验证结果中会给出 `timingCertificates` 数组。每项按验证顺序记录从零开始的
+`timestampIndex`、`essVersion`、`hashAlgorithm`、`signedDigest`、`attachedDigest` 和
+`digestMatch`。同时保留原始 UTC 时间及 `validity`、签名算法、字节数和 `signatureProfile`。
+双 ESS 属性优先展示 v2 比较。多个附加引用时不推断对应关系。即使签名字段损坏，只要证书
+边界和主体可解析，仍比较原始 DER 摘要。`supported` 仅表示签名字段符合格式要求，不能证明
+属性签发者的签名有效。以每个签者的 `verification` 和配对的 `verification` 判断最终结果。
+
 ```powershell
 PESignAnalyzerOpenSSL.exe --json --strict-timestamps --windows-signature-source sample.sys
 ```
@@ -610,6 +623,23 @@ Other states are `incomplete`, `unmatched`, `not_catalog` and `unavailable`.
 Catalog file size, SHA-256 and the one-based Windows SHA-256/SHA-1 enumeration
 positions are diagnostic only. The candidate list remains sorted by path.
 No observed source grants trust or changes the main verdict or exit code.
+
+`windowsSource.observedMemberTag` is present only for a 40- or 64-digit hex
+member tag matching the native SIP provider's indirect digest. The same
+catalog signature may cover both SHA-1 and SHA-256 entries. Independent
+verification still requires a SHA-256 binding even if Windows used SHA-1.
+
+After checking the TSA identity and first ESS reference, the verifier reports
+`timingCertificates` when it can compare a single additional reference to an
+attached timing attribute certificate. Each entry includes the zero-based
+verification index `timestampIndex`, `essVersion`, `hashAlgorithm`,
+`signedDigest`, `attachedDigest`, `digestMatch`, UTC times, `validity`,
+signature algorithm, size and `signatureProfile`. The v2 comparison is shown
+when both ESS attributes exist. No comparison is inferred from multiple
+additional IDs. Malformed signature fields still allow a digest comparison
+when the certificate body and boundaries are readable. A `supported`
+signature profile checks encoding and size only. It conveys no independent
+attribute authority trust. Consult the signer and pair verdicts separately.
 
 Embedded script MD5 digests are recomputed for diagnosis only. A measured
 mismatch is invalid and even a match remains unsupported.

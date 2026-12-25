@@ -64,6 +64,7 @@ using SystemCatalogs = std::map<std::filesystem::path, CatalogRanks>;
 SystemCatalogs system_catalogs(const AnalysisContext& options, CatalogDiscovery& discovery);
 WindowsSignatureSource windows_signature_source(const std::filesystem::path& file,
                                                const std::vector<std::uint8_t>& bytes);
+std::string observed_catalog_tag(const wchar_t* tag, const std::uint8_t* digest, std::size_t size);
 void match_windows_source(WindowsSignatureSource& source, const CatalogDiscovery& discovery);
 bool catalog_content_contains(const std::uint8_t* data, std::size_t size,
     const std::vector<std::uint8_t>& digest);

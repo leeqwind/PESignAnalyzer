@@ -1,6 +1,7 @@
 #pragma once
 
 #include "der.h"
+#include "pesign/analyzer.h"
 
 #include <openssl/ts.h>
 #include <string>
@@ -10,6 +11,7 @@ namespace pesign::detail {
 
 struct TimingReferences {
     std::vector<unsigned char> v1, v2;
+    std::optional<TimingCertificateCheck> check;
 };
 
 // Return the remaining X.509 constraints only for a verified Authenticode

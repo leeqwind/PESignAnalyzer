@@ -1021,9 +1021,58 @@ int run(int argc, Char** argv) {
                 check(TimingCase::sha1_signature, {signature});
                 check(TimingCase::short_signature, {signature});
                 check(TimingCase::malformed_bits, {"Malformed timing certificate signature fields"});
+                check(TimingCase::malformed_changed, {"Malformed timing certificate signature fields", digest});
                 check(TimingCase::shifted_validity, {validity, digest});
                 check(TimingCase::shifted_legacy, {validity, digest, signature});
                 check(TimingCase::shifted_inside_legacy, {digest, signature});
+            }},
+            {"Timing certificate comparisons describe evidence independently of timestamp policy", [&] {
+                auto opts = options(fixtures);
+                for (const auto test : {TimingCase::shifted_legacy, TimingCase::shifted_inside_legacy}) {
+                    const auto bytes = timing_sample(fixtures, test);
+                    for (const bool strict : {false, true}) {
+                        opts.strict_timestamps = strict;
+                        const auto result = pesign::analyze_bytes(bytes, opts);
+                        const auto& v = first(result);
+                        const auto& c = v.timing_certificates.at(0);
+                        const bool early = test == TimingCase::shifted_legacy;
+                        require(v.timestamp == (strict ? "invalid" : "valid") &&
+                                result.verification.overall == v.timestamp &&
+                                v.timing_certificates.size() == 1 && c.timestamp_index == 0 &&
+                                c.ess_version == "v2" && c.hash_algorithm == "SHA256" &&
+                                c.signed_digest.size() == 64 && c.attached_digest.size() == 64 &&
+                                c.signed_digest != c.attached_digest && c.gen_time == "20260102030405Z" &&
+                                c.not_before == (early ? "20260102080000Z" : "20260102020000Z") &&
+                                c.not_after == (early ? "20260103080000Z" : "20260103020000Z") &&
+                                c.validity == (early ? "not_yet_valid" : "within_interval") &&
+                                c.signature_profile == "unsupported" && c.signature_bytes == 128 &&
+                                c.signature_algorithm == "sha1WithRSAEncryption", "timing evidence lost or substituted");
+                        const auto json = pesign::to_json(result);
+                        require(json.find("\"timingCertificates\":[{\"timestampIndex\":0") != std::string::npos &&
+                                json.find("\"digestMatch\":false") != std::string::npos &&
+                                json.find("\"signatureProfile\":\"unsupported\"") != std::string::npos,
+                                "missing structured timing comparison");
+                    }
+                }
+                opts.strict_timestamps = true;
+                const auto inspect = [&](TimingCase test) {
+                    return first(pesign::analyze_bytes(timing_sample(fixtures, test), opts));
+                };
+                const auto fractional = inspect(TimingCase::fractional_expiry);
+                const auto& expired = fractional.timing_certificates.at(0);
+                require(expired.gen_time == "20260102030405.001Z" && expired.validity == "expired" &&
+                        expired.signed_digest == expired.attached_digest && expired.signature_profile == "supported" &&
+                        fractional.timestamp == "invalid", "fractional expiry hidden by matching digest");
+                const auto malformed = inspect(TimingCase::malformed_changed);
+                require(malformed.timing_certificates.at(0).signature_profile == "malformed" &&
+                        malformed.timestamp == "invalid", "malformed signature masked digest check");
+                const auto weak = inspect(TimingCase::v1_match);
+                require(weak.timing_certificates.at(0).ess_version == "v1" &&
+                        weak.timing_certificates.at(0).signed_digest.size() == 40 && weak.timestamp == "invalid",
+                        "SHA-1 metadata granted trust");
+                for (const auto test : {TimingCase::wrong_first, TimingCase::wrong_imprint,
+                                        TimingCase::missing, TimingCase::mixed})
+                    require(inspect(test).timing_certificates.empty(), "misattributed ESS comparison");
             }},
             {"Microsoft additional ESS references distinguish compatibility and strict policy", [&] {
                 auto ms = fixtures.signature(fixtures.expired.get());
@@ -1783,6 +1832,23 @@ int run(int argc, Char** argv) {
                             sk_PKCS7_SIGNER_INFO_value(observed->d.sign->signer_info, 0)))),
                         "catalog identity or strict failure lost");
                 auto& source = d.windows_source.emplace();
+                const Bytes tag_digest(20, 0xab);
+                const std::wstring tag = L"abababababababababababababababababababab";
+                source.observed_member_tag = pesign::detail::observed_catalog_tag(
+                    tag.c_str(), tag_digest.data(), tag_digest.size());
+                require(source.observed_member_tag == pesign::detail::hex_bytes(tag_digest),
+                        "native SHA-1 tag was not normalized");
+                const Bytes strong(32,0xcd);
+                const auto strong_tag = pesign::detail::hex_bytes(strong);
+                require(pesign::detail::observed_catalog_tag(std::wstring(strong_tag.begin(),strong_tag.end()).c_str(),
+                        strong.data(),strong.size()) == strong_tag, "native SHA-256 tag lost");
+                for (const auto& bad : {tag.substr(1), tag + L"0", L"00" + tag.substr(2), L"xy" + tag.substr(2)})
+                    require(pesign::detail::observed_catalog_tag(bad.c_str(),tag_digest.data(),20).empty(),
+                            "unconfirmed member tag exported");
+                require(pesign::detail::observed_catalog_tag(nullptr,tag_digest.data(),20).empty() &&
+                        pesign::detail::observed_catalog_tag(tag.c_str(),nullptr,20).empty() &&
+                        pesign::detail::observed_catalog_tag(tag.c_str(),tag_digest.data(),19).empty(),
+                        "unsupported member tag exported");
                 source.kind = "catalog";
                 source.signer_sha256 = s.certificate_sha256;
                 source.signature_value_sha256 = s.signature_value_sha256;
@@ -1794,6 +1860,8 @@ int run(int argc, Char** argv) {
                 };
                 check("unique", {1});
                 require(pesign::to_json(result).find("\"matchingCandidates\":[1]") != std::string::npos &&
+                        pesign::to_json(result).find("\"observedMemberTag\":\"" + source.observed_member_tag + "\"")
+                            != std::string::npos &&
                         pesign::to_text(result).find("windowsSource: ") != std::string::npos, "source evidence missing");
                 auto copy = d.candidates[1];
                 copy.file = "duplicate.cat";
@@ -2249,6 +2317,13 @@ int run(int argc, Char** argv) {
                             "timestamp and legacy membership findings must coexist");
                     if (strict) {
                         const auto text = pesign::to_text(report);
+                        const auto& timing = c.verification.timing_certificates.at(0);
+                        require(timing.validity == "not_yet_valid" && timing.signature_profile == "unsupported" &&
+                                timing.signed_digest != timing.attached_digest &&
+                                c.verification.content_digest == "unsupported" &&
+                                std::any_of(c.issues.begin(), c.issues.end(), [](const auto& issue) {
+                                    return issue.code == "timestamp_invalid" && !issue.reason.empty();
+                                }), "independent timestamp and weak member evidence lost");
                         require(text.find("before notBefore") != std::string::npos &&
                                 text.find("attachedDER=") != std::string::npos, "catalog timestamp evidence lost");
                     }

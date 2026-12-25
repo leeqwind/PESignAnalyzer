@@ -81,7 +81,8 @@ void summarize(Analysis& result, bool verify) {
             }
             if (v.revocation == "revoked") issue("certificate_revoked", v.revocation, index);
             if (v.timestamp == "invalid" || v.timestamp == "untrusted")
-                issue("timestamp_invalid", v.timestamp, index);
+                issue("timestamp_invalid", v.timestamp, index,
+                      "No trusted timestamp available for the signer certificate chain");
             intact |= v.content_digest == "valid" && v.signed_content == "valid" && v.signature_value == "valid";
             if (v.overall == "indeterminate") signer_indeterminate = true;
             else if (v.overall != "valid") signer_invalid = true;

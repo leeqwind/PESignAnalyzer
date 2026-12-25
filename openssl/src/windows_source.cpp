@@ -5,11 +5,26 @@
 #include <windows.h>
 #include <wintrust.h>
 #include <softpub.h>
+#include <mssip.h>
+#include <mscat.h>
 #include <algorithm>
 #include <cstring>
 #endif
 
 namespace pesign::detail {
+
+// An observed tag can refer to a different member of the same signed CTL.
+// Expose only digest-shaped tags confirmed by the provider's indirect data.
+std::string observed_catalog_tag(const wchar_t* tag, const std::uint8_t* digest, std::size_t size) {
+    if (!tag || !digest || (size != 20 && size != 32)) return {};
+    const auto expected = hex_bytes({digest, digest + size});
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        const auto c = tag[i];
+        const auto upper = c >= L'a' && c <= L'f' ? c - L'a' + L'A' : c;
+        if (upper != expected[i]) return {};
+    }
+    return tag[expected.size()] == 0 ? expected : std::string{};
+}
 
 // Correlate a native observation with independently verified CMS signatures.
 // Never use a different candidate's trust, the enumeration order, or the file
@@ -96,6 +111,21 @@ bool same_input(HANDLE file, const std::vector<std::uint8_t>& bytes) {
     return SetFilePointerEx(file, {}, nullptr, FILE_BEGIN) != FALSE;
 }
 
+std::string member_tag(const CRYPT_PROVIDER_DATA& provider) {
+    if (provider.cbStruct < offsetof(CRYPT_PROVIDER_DATA, pPDSip) + sizeof(provider.pPDSip) ||
+        provider.dwSubjectChoice != CPD_CHOICE_SIP) return {};
+    const auto* sip = provider.pPDSip;
+    if (!sip || sip->cbStruct < sizeof(PROVDATA_SIP) || !sip->psIndirectData) return {};
+    const auto* info = sip->psSipSubjectInfo;
+    if (!info || info->cbSize < sizeof(SIP_SUBJECTINFO) || info->dwUnionChoice != MSSIP_ADDINFO_CATMEMBER)
+        return {};
+    const auto* member = info->psCatMember;
+    if (!member || member->cbStruct < sizeof(MS_ADDINFO_CATALOGMEMBER) || !member->pMember ||
+        member->pMember->cbStruct < sizeof(CRYPTCATMEMBER)) return {};
+    const auto& digest = sip->psIndirectData->Digest;
+    return observed_catalog_tag(member->pMember->pwszReferenceTag, digest.pbData, digest.cbData);
+}
+
 bool identify_catalog(HANDLE state, WindowsSignatureSource& result) {
     auto* provider = WTHelperProvDataFromStateData(state);
     if (!provider || !provider->hMsg) return false;
@@ -120,6 +150,7 @@ bool identify_catalog(HANDLE state, WindowsSignatureSource& result) {
                                            thumbprint.data(), &n) || n != thumbprint.size()) return false;
     result.signature_value_sha256 = hex_bytes(formats::hash(EVP_sha256(), signature));
     result.signer_sha256 = hex_bytes(thumbprint);
+    result.observed_member_tag = member_tag(*provider);
     return true;
 }
 } // namespace

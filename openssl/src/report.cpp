@@ -96,6 +96,22 @@ std::string timestamp(const Timestamp& t) {
         + ",\"certificates\":" + array(t.certificates, certificate) + "}";
 }
 
+std::string timing_check(const TimingCertificateCheck& c) {
+    return "{\"timestampIndex\":" + std::to_string(c.timestamp_index)
+        + ",\"essVersion\":" + quote(c.ess_version)
+        + ",\"hashAlgorithm\":" + quote(c.hash_algorithm)
+        + ",\"signedDigest\":" + quote(c.signed_digest)
+        + ",\"attachedDigest\":" + quote(c.attached_digest)
+        + ",\"digestMatch\":" + (c.signed_digest == c.attached_digest ? "true" : "false")
+        + ",\"genTime\":" + quote(c.gen_time)
+        + ",\"notBefore\":" + quote(c.not_before)
+        + ",\"notAfter\":" + quote(c.not_after)
+        + ",\"validity\":" + quote(c.validity)
+        + ",\"signatureAlgorithm\":" + quote(c.signature_algorithm)
+        + ",\"signatureBytes\":" + std::to_string(c.signature_bytes)
+        + ",\"signatureProfile\":" + quote(c.signature_profile) + "}";
+}
+
 std::string verification(const Verification& v) {
     return "{\"contentDigest\":" + quote(v.content_digest)
         + ",\"signedContent\":" + quote(v.signed_content)
@@ -104,6 +120,7 @@ std::string verification(const Verification& v) {
         + ",\"cmsSignature\":" + quote(v.cms_signature)
         + ",\"certificateChain\":" + quote(v.certificate_chain)
         + ",\"timestamp\":" + quote(v.timestamp)
+        + (v.timing_certificates.empty() ? "" : ",\"timingCertificates\":" + array(v.timing_certificates, timing_check))
         + ",\"revocation\":" + quote(v.revocation)
         + ",\"overall\":" + quote(v.overall)
         + ",\"errorCode\":" + std::to_string(v.error_code)
@@ -228,6 +245,7 @@ static std::string source_json(const WindowsSignatureSource& s) {
     return "{\"kind\":" + quote(s.kind) + ",\"status\":" + quote(s.status)
         + ",\"signerSha256\":" + quote(s.signer_sha256)
         + ",\"signatureValueSha256\":" + quote(s.signature_value_sha256)
+        + (s.observed_member_tag.empty() ? "" : ",\"observedMemberTag\":" + quote(s.observed_member_tag))
         + ",\"matchingCandidates\":" + array(s.matching_candidates, [](std::size_t i) { return std::to_string(i); })
         + ",\"diagnostic\":" + quote(s.diagnostic) + "}";
 }

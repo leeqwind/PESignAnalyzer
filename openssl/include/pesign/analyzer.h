@@ -71,6 +71,21 @@ struct Options {
     bool verify_duplicate_members = false; // Independent evidence only. Require every duplicate PE binding.
 };
 
+// Per Microsoft timestamp. Only an unambiguous, single additional ESS ID
+// is compared here. Neither the digest nor the signature profile grants trust.
+struct TimingCertificateCheck {
+    std::size_t timestamp_index = 0;
+    std::string ess_version;
+    std::string hash_algorithm;
+    std::string signed_digest;
+    std::string attached_digest;
+    std::string gen_time, not_before, not_after;
+    std::string validity = "not_checked";
+    std::string signature_algorithm;
+    std::size_t signature_bytes = 0;
+    std::string signature_profile = "not_checked";
+};
+
 struct Verification {
     std::string content_digest = "not_checked";
     std::string cms_signature = "not_checked";
@@ -85,6 +100,7 @@ struct Verification {
     std::string signed_content = "not_checked";
     std::string signature_value = "not_checked";
     std::string certificate_chain_error;
+    std::vector<TimingCertificateCheck> timing_certificates;
 };
 
 struct Timestamp {
@@ -202,6 +218,8 @@ struct WindowsSignatureSource {
     std::string signature_value_sha256;
     std::vector<std::size_t> matching_candidates; // Zero-based indexes in CatalogDiscovery::candidates.
     std::string diagnostic;
+    // Native SIP observation, independent of the project's SHA-256 membership gate.
+    std::string observed_member_tag;
 };
 
 struct CatalogDiscovery {

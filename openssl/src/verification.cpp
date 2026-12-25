@@ -370,6 +370,7 @@ struct TimestampResult {
     std::string revocation = "not_checked";
     std::optional<std::time_t> time;
     std::vector<std::string> details;
+    std::optional<TimingCertificateCheck> timing_certificate;
 };
 
 bool tsa_name_matches(GENERAL_NAME* name, X509* certificate) {
@@ -387,6 +388,7 @@ bool tsa_name_matches(GENERAL_NAME* name, X509* certificate) {
 struct TimingReference {
     Bytes token;
     TS_TST_INFO* info;
+    std::optional<TimingCertificateCheck>& check;
     bool resolved = false;
     std::vector<std::string> failures;
 };
@@ -441,9 +443,10 @@ bool check_ess(CMS_SignerInfo* signer, const ChainResult& verified_chain, bool o
     // Keep the original first TSA ID and all remaining X.509 constraints
     // in each signed attribute. Never turn an AC into a trust anchor.
     TimingReferences remaining;
-    if (!resolve_timing_references(timing->token, timing->info, sk_X509_value(candidates.get(), 0),
-                                   sk_X509_value(candidates.get(), 1), attribute_bytes(v1), attribute_bytes(v2),
-                                   remaining, timing->failures)) return false;
+    const bool resolved = resolve_timing_references(timing->token, timing->info, sk_X509_value(candidates.get(), 0),
+        sk_X509_value(candidates.get(), 1), attribute_bytes(v1), attribute_bytes(v2), remaining, timing->failures);
+    if (remaining.check && !remaining.check->signed_digest.empty()) timing->check = std::move(remaining.check);
+    if (!resolved) return false;
     ERR_clear_error();
     if (v1) {
         const auto* cursor = remaining.v1.data();
@@ -547,7 +550,7 @@ TimestampResult rfc3161(Bytes raw, Bytes original_signature, STACK_OF(X509)* add
         return result;
     }
     ERR_clear_error();
-    TimingReference timing{token_der, info.get(), false, {}};
+    TimingReference timing{token_der, info.get(), result.timing_certificate, false, {}};
     if (!check_ess(signer, chain, false, microsoft ? &timing : nullptr)) {
         const std::string openssl_error = errors();
         if (timing.failures.empty()) timing.failures.push_back(openssl_error);
@@ -644,9 +647,13 @@ std::optional<std::time_t> verify_timestamps(PKCS7_SIGNER_INFO* signer, STACK_OF
                 return std::nullopt;
             }
             const Bytes raw = attribute_bytes(X509_ATTRIBUTE_get0_type(attr, j));
-            const TimestampResult timestamp = rfc ? rfc3161(raw, bytes(signer->enc_digest), bag, options,
+            TimestampResult timestamp = rfc ? rfc3161(raw, bytes(signer->enc_digest), bag, options,
                 id == microsoft_timestamp_oid) :
                 legacy(raw, bytes(signer->enc_digest), bag, options, crls);
+            if (timestamp.timing_certificate) {
+                timestamp.timing_certificate->timestamp_index = static_cast<std::size_t>(timestamp_count - 1);
+                verification.timing_certificates.push_back(std::move(*timestamp.timing_certificate));
+            }
             for (const auto& text : timestamp.details)
                 detail(verification, "Timestamp " + std::to_string(timestamp_count - 1) + ": " + text);
             merge_revocation(verification.revocation, timestamp.revocation);
